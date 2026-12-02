@@ -10,10 +10,13 @@ Installation complète **Sim2Real** pour le robot humanoïde sur roues **Unitree
 - [`mujoco/`](mujoco/) :
   - `unitree_G1_D.xml` : modèle MuJoCo complet du G1-D (roues, vérin télescopique, torse 2 DDL, 2 bras 7 DDL, 2 pinces Dex1 `0..0.041 m`, 5 caméras `torso_stereo_left`, `torso_stereo_right`, `left_wrist_cam`, `right_wrist_cam`, `agv_depth_cam`).
   - `unitree_G1_D_plateau.xml` : scène complète avec le plateau chirurgical 9 cases (`cases_plateau9.json`) fixé sur `torso_link` à `[0.20, 0.0, -0.13]` m et les 9 instruments manipulables.
+  - `unitree_G1_D_lab.xml` : scène salle d'opération (table opératoire, chariot, colonne, cloisons) pour tester le LiDAR 360° et les heatmaps de proximité.
   - `build_plateau9_scene.py` : régénère `unitree_G1_D_plateau.xml` depuis `config/cases_plateau9.json`.
+  - `build_lab_scene.py` : génère `unitree_G1_D_lab.xml` depuis `unitree_G1_D_plateau.xml`.
   - `sim_g1_d.py` : simulation interactive MuJoCo (AGV + mât + torse + bras + Dex1 + télémétrie PNG).
   - `test_g1_d_arms.py` : tests sûrs en simulation MuJoCo (`--mode sim`), sonde lecture seule RJ45 (`--mode probe`), et exécution réelle RJ45 (`--mode real`, `rt/arm_sdk` ou `rt/lowcmd`).
   - `test_g1_d_vision.py` : rendu multi-caméras (`torso_stereo_left/right`, `left/right_wrist_cam`), carte de profondeur, triangulation `StereoSGBM` et détection OpenCV des 9 instruments.
+  - `test_g1_d_live_sensors.py` : cockpit interactif temps réel (vue 3D + stéréo 9 cases + caméras poignets + heatmap proximité stéréo/depth + heatmap radar LiDAR 360° avec pilotage clavier `Z/Q/S/D`).
 - [`config/cases_plateau9.json`](config/cases_plateau9.json) : géométrie exacte et dimensions des 9 compartiments/instruments.
 - [`ros2_msgs/unitree_hg/`](ros2_msgs/unitree_hg/) : définitions de messages ROS 2 / DDS `unitree_hg` (`LowCmd`, `LowState`, `MotorCmd`, `MotorState`, `HandCmd`, etc.).
 - [`simulink/`](simulink/) : modèle Simulink Sim2Real (`Sim2Real_Unitree_G1D.slx`, `build_g1d_model.m`, `launcher_g1d.m`, `sim2real_g1d_config.m`).
@@ -33,6 +36,9 @@ chmod +x scripts/setup_sim2real.sh
 ### 2. Tester en simulation MuJoCo (vision + plateau 9 cases + bras)
 
 ```bash
+# Cockpit interactif temps reel (caméras + heatmap stéréo + radar LiDAR 360° + Z/Q/S/D) :
+env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 python3 mujoco/test_g1_d_live_sensors.py
+
 # Vision stéréo torse + caméras poignets sur le plateau 9 cases :
 env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 python3 mujoco/test_g1_d_vision.py
 
