@@ -5,6 +5,7 @@ __pycache__/
 build/
 install/
 log/
+COLCON_IGNORE
 mujoco/*.png
 simulink/**/slprj/
 simulink/**/+bus_conv_fcns/
