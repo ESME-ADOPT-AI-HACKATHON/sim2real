@@ -14,13 +14,14 @@ import numpy as np
 if str(pathlib.Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from visual_recognition_adapter import VisualRecognitionBridge, VisualRecognitionConfig
+from visual_recognition_adapter import TrackedTelemetry, VisualRecognitionBridge, VisualRecognitionConfig
 
 
 @dataclass(frozen=True)
 class LiveSensorConfig:
     tile_w: int = 320
     tile_h: int = 240
+    panel_w: int = 320
     dt_sim: float = 0.002
     substeps_per_tick: int = 12
     lidar_n_az: int = 180
@@ -31,7 +32,7 @@ class LiveSensorConfig:
     stereo_min_m: float = 0.22
     vision_mode: str = "auto"
     vision_repo: Optional[str] = None
-    enable_yolo: bool = False
+    enable_yolo: Optional[bool] = None
 
 
 @dataclass
@@ -193,6 +194,10 @@ class G1DLiveSensors:
         self._ray_geomid: np.ndarray = np.zeros(self._n_rays, dtype=np.int32)
         self._ray_dist: np.ndarray = np.zeros(self._n_rays, dtype=np.float64)
         self._last_vision_world: Dict[int, np.ndarray] = {}
+        self._last_hsv_telemetry: List[TrackedTelemetry] = []
+        self._last_frame_ts: float = time.monotonic()
+        self._fps_ema: float = 0.0
+        self._obj_base_z_m: Dict[int, float] = {}
         self._team_vision: VisualRecognitionBridge = VisualRecognitionBridge(
             VisualRecognitionConfig(repo_hint=cfg.vision_repo, enable_yolo=cfg.enable_yolo)
         )
@@ -210,6 +215,7 @@ class G1DLiveSensors:
         ctrl_state.grasp_q_int = np.zeros(7, dtype=float)
         ctrl_state.use_team_vision = (self._cfg.vision_mode != "hsv") and self._team_vision.available
         self._team_vision.reset_references()
+        self._last_hsv_telemetry = []
         with self._lock:
             mujoco.mj_resetDataKeyframe(self._model, self._data, 0)
             left_q, right_q, _ = ARM_PRESETS.get(ctrl_state.arm_preset, ARM_PRESETS[1])
@@ -220,6 +226,8 @@ class G1DLiveSensors:
             mujoco.mj_forward(self._model, self._data)
             for _ in range(150):
                 mujoco.mj_step(self._model, self._data)
+            for cid, bid in self._inst_bodies.items():
+                self._obj_base_z_m[cid] = float(self._data.xpos[bid, 2])
 
     def _side_indices(self, side: str) -> Tuple[List[int], List[int], List[int], np.ndarray, np.ndarray]:
         names: List[str] = [f"{side}_{s}" for s in ARM_SUFFIXES]
@@ -435,6 +443,14 @@ class G1DLiveSensors:
             ray_geoms: np.ndarray = self._ray_geomid.copy()
             tray_h_cm: float = float((self._data.xpos[self._torso_id, 2] - 0.13) * 100.0)
             target_obj_z: float = float(self._data.xpos[self._inst_bodies[ctrl_state.grasp_case_id], 2])
+            grip_l_mm: float = float(self._data.qpos[self._jnt_qadr["left_dex1_finger_joint_1"]]) * 1000.0
+            grip_r_mm: float = float(self._data.qpos[self._jnt_qadr["right_dex1_finger_joint_1"]]) * 1000.0
+
+        now_ts: float = time.monotonic()
+        dt_tick: float = max(1e-3, now_ts - self._last_frame_ts)
+        self._last_frame_ts = now_ts
+        inst_fps: float = 1.0 / dt_tick
+        self._fps_ema = inst_fps if self._fps_ema == 0.0 else 0.85 * self._fps_ema + 0.15 * inst_fps
 
         fovy_deg: float = float(self._model.cam_fovy[self._cam_ids["torso_stereo_left"]])
         fy: float = 0.5 * float(self._cfg.tile_h) / math.tan(0.5 * math.radians(fovy_deg))
@@ -464,18 +480,19 @@ class G1DLiveSensors:
             if ctrl_state.grasp_active
             else ARM_PRESETS[ctrl_state.arm_preset][2]
         )
+        team_active: bool = ctrl_state.use_team_vision and self._team_vision.available
         vis_tag: str = (
-            "Team tracking.py"
-            if (ctrl_state.use_team_vision and self._team_vision.available)
-            else "HSV Mask"
+            "Team YOLO+ORB" if (team_active and self._team_vision.yolo_active) else "Team tracking.py" if team_active else "HSV Mask"
         )
         overview_hud: np.ndarray = self._label_tile(rgb_overview, f"3D G1-D | {phase_label}")
         det_hud: np.ndarray = self._label_tile(det_rgb, f"Torso [{vis_tag}] | {detected_cnt}/9")
 
         top_row: np.ndarray = np.hstack([overview_hud, det_hud, stereo_heat])
         bot_row: np.ndarray = np.hstack([wrist_l_hud, wrist_r_hud, lidar_hud])
-        grid: np.ndarray = np.vstack([top_row, bot_row])
+        cam_grid: np.ndarray = np.vstack([top_row, bot_row])
 
+        base_z: float = self._obj_base_z_m.get(ctrl_state.grasp_case_id, target_obj_z)
+        obj_dz_cm: float = (target_obj_z - base_z) * 100.0
         metrics: Dict[str, float] = {
             "detected": float(detected_cnt),
             "min_stereo_m": min_stereo_m,
@@ -486,8 +503,143 @@ class G1DLiveSensors:
             "wrist_r_cm": wrist_r_cm,
             "tray_h_cm": tray_h_cm,
             "obj_z_m": target_obj_z,
+            "obj_dz_cm": obj_dz_cm,
+            "grip_l_mm": grip_l_mm,
+            "grip_r_mm": grip_r_mm,
+            "fps": self._fps_ema,
         }
+        panel: np.ndarray = self._render_telemetry_panel(ctrl_state, metrics, vis_tag, team_active)
+        grid: np.ndarray = np.hstack([cam_grid, panel])
         return grid, metrics
+
+    def _render_telemetry_panel(
+        self,
+        ctrl_state: LiveControlState,
+        metrics: Dict[str, float],
+        vis_tag: str,
+        team_active: bool,
+    ) -> np.ndarray:
+        panel_h: int = self._cfg.tile_h * 2
+        panel_w: int = self._cfg.panel_w
+        bgr: np.ndarray = np.full((panel_h, panel_w, 3), (32, 22, 16), dtype=np.uint8)
+        cv2.rectangle(bgr, (0, 0), (panel_w, 24), (48, 32, 20), -1)
+        cv2.putText(
+            bgr,
+            f"FEEDBACK TEMPS REEL | {metrics['fps']:4.1f} FPS",
+            (8, 16),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            (255, 242, 225),
+            1,
+            cv2.LINE_AA,
+        )
+
+        cv2.putText(bgr, f"Algo : {vis_tag}", (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (120, 240, 140), 1, cv2.LINE_AA)
+        yolo_txt: str = f"YOLO26: {self._team_vision.yolo_status}" if team_active else "YOLO26: HSV fallback"
+        if team_active and self._team_vision.yolo_active:
+            raw_y: List[Tuple[str, float]] = self._team_vision.raw_yolo
+            raw_lbl: str = ", ".join(f"{c}:{s:.2f}" for c, s in raw_y[:2]) if raw_y else "0 classe COCO tray"
+            yolo_txt = f"YOLO26 [{self._team_vision.yolo_status}]: {raw_lbl}"
+        cv2.putText(bgr, yolo_txt[:46], (8, 59), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (90, 220, 255), 1, cv2.LINE_AA)
+
+        act_color: Tuple[int, int, int] = (80, 175, 255) if ctrl_state.grasp_active else (210, 210, 210)
+        act_str: str = (
+            f"SAISIE #{ctrl_state.grasp_case_id} ({ctrl_state.grasp_side.upper()}) -> {ctrl_state.grasp_stage}"
+            if ctrl_state.grasp_active
+            else f"ACTION : {ARM_PRESETS[ctrl_state.arm_preset][2]}"
+        )
+        cv2.putText(bgr, act_str[:46], (8, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.38, act_color, 1, cv2.LINE_AA)
+
+        gl_mm: float = metrics["grip_l_mm"]
+        gr_mm: float = metrics["grip_r_mm"]
+        dz_cm: float = metrics["obj_dz_cm"]
+        wl_cm: float = metrics["wrist_l_cm"]
+        wr_cm: float = metrics["wrist_r_cm"]
+        grip_lbl: str = "HOLD" if (ctrl_state.gripper_close or (ctrl_state.grasp_active and ctrl_state.grasp_stage in ("4:Close Dex1", "5:Lift +20cm", "6:Hold Show", "7:Lower Back"))) else "OPEN"
+        cv2.putText(
+            bgr,
+            f"Dex1 {grip_lbl} ({gl_mm:4.1f}/{gr_mm:4.1f}mm) dZ:{dz_cm:+5.1f}cm",
+            (8, 100),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.36,
+            (110, 235, 255) if grip_lbl == "HOLD" else (235, 235, 235),
+            1,
+            cv2.LINE_AA,
+        )
+        wr_col: Tuple[int, int, int] = (70, 100, 255) if min(wl_cm, wr_cm) < 22.0 else (200, 220, 230)
+        cv2.putText(
+            bgr,
+            f"Poignet L/R: {wl_cm:5.1f} / {wr_cm:5.1f} cm",
+            (8, 117),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.37,
+            wr_col,
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            bgr,
+            f"LiDAR Min: {metrics['min_lidar_m']:.2f}m ({metrics['min_lidar_deg']:+.0f}deg) | AGV:{metrics['agv_min_m']:.2f}m",
+            (8, 134),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.36,
+            (255, 200, 110),
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.line(bgr, (6, 144), (panel_w - 6, 144), (75, 65, 55), 1)
+        cv2.putText(bgr, "ID", (6, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(bgr, "OBJET", (28, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(bgr, "SRC", (112, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(bgr, "ANG", (158, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(bgr, "TORSE X,Y,Z (cm)", (198, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
+
+        rows_by_id: Dict[int, TrackedTelemetry] = {
+            t.case_id: t for t in (self._team_vision.telemetry if team_active else self._last_hsv_telemetry)
+        }
+        y0: int = 182
+        for idx, spec in enumerate(TARGET_SPECS):
+            row_y: int = y0 + idx * 31
+            t: Optional[TrackedTelemetry] = rows_by_id.get(spec.case_id)
+            is_tgt: bool = ctrl_state.grasp_active and ctrl_state.grasp_case_id == spec.case_id
+            if is_tgt:
+                cv2.rectangle(bgr, (4, row_y - 14), (panel_w - 4, row_y + 11), (36, 62, 95), -1)
+            mark: str = ">" if is_tgt else ""
+            if t is None:
+                col: Tuple[int, int, int] = (140, 140, 145)
+                src_s: str = "--"
+                ang_s: str = "--"
+                xyz_s: str = "(attente)"
+            else:
+                src_s = t.src[:5]
+                ang_s = f"{t.angle_deg:+.0f}d" if t.angle_deg is not None else "--"
+                if t.torso_xyz_cm is not None:
+                    xyz_s = f"{t.torso_xyz_cm[0]:+.0f}, {t.torso_xyz_cm[1]:+.0f}, {t.torso_xyz_cm[2]:+.0f}"
+                else:
+                    xyz_s = "(occulte)"
+                if not t.visible:
+                    col = (80, 95, 245)
+                elif t.src in ("ORB", "HSV"):
+                    col = (95, 235, 130)
+                else:
+                    col = (70, 225, 255)
+            cv2.putText(bgr, f"{mark}{spec.case_id}", (6, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.36, col, 1, cv2.LINE_AA)
+            cv2.putText(bgr, spec.name[:10], (28, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.36, col, 1, cv2.LINE_AA)
+            cv2.putText(bgr, src_s, (112, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.35, col, 1, cv2.LINE_AA)
+            cv2.putText(bgr, ang_s, (158, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.35, col, 1, cv2.LINE_AA)
+            cv2.putText(bgr, xyz_s, (198, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.35, col, 1, cv2.LINE_AA)
+
+        cv2.putText(
+            bgr,
+            "[P/T/O]=Grasp [B]=Vision [M]=SGBM [V]=MP4",
+            (6, panel_h - 8),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.33,
+            (150, 165, 180),
+            1,
+            cv2.LINE_AA,
+        )
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
     def _label_tile(self, rgb: np.ndarray, title: str, badge_color: Tuple[int, int, int] = (20, 26, 36)) -> np.ndarray:
         out: np.ndarray = rgb.copy()
@@ -587,13 +739,16 @@ class G1DLiveSensors:
 
         detected: int = 0
         vision_world = {}
+        hsv_rows: List[TrackedTelemetry] = []
         for spec, (x, y, w, h), obj_mask in self._collect_hsv_detections(hsv, tray_valid, p_torso):
             pts_z: np.ndarray = p_torso[:, :, 2][obj_mask > 0]
+            torso_cm: Optional[Tuple[float, float, float]] = None
             if pts_z.size > 0:
                 z_top: float = float(np.percentile(pts_z, 95))
                 top_cap: np.ndarray = (obj_mask > 0) & (p_torso[:, :, 2] >= z_top - 0.005)
                 if np.any(top_cap):
                     pts_top: np.ndarray = p_world[top_cap]
+                    pts_t_top: np.ndarray = p_torso[top_cap]
                     vision_world[spec.case_id] = np.array(
                         [
                             0.5 * (float(np.min(pts_top[:, 0])) + float(np.max(pts_top[:, 0]))),
@@ -602,14 +757,35 @@ class G1DLiveSensors:
                         ],
                         dtype=float,
                     )
+                    torso_cm = (
+                        float(np.median(pts_t_top[:, 0])) * 100.0,
+                        float(np.median(pts_t_top[:, 1])) * 100.0,
+                        float(np.median(pts_t_top[:, 2])) * 100.0,
+                    )
                 else:
-                    vision_world[spec.case_id] = p_world[
-                        min(self._cfg.tile_h - 1, y + h // 2),
-                        min(self._cfg.tile_w - 1, x + w // 2),
-                    ].copy()
+                    cy_i: int = min(self._cfg.tile_h - 1, y + h // 2)
+                    cx_i: int = min(self._cfg.tile_w - 1, x + w // 2)
+                    vision_world[spec.case_id] = p_world[cy_i, cx_i].copy()
+                    torso_cm = (
+                        float(p_torso[cy_i, cx_i, 0]) * 100.0,
+                        float(p_torso[cy_i, cx_i, 1]) * 100.0,
+                        float(p_torso[cy_i, cx_i, 2]) * 100.0,
+                    )
+            hsv_rows.append(
+                TrackedTelemetry(
+                    case_id=spec.case_id,
+                    name=spec.name,
+                    visible=True,
+                    src="HSV",
+                    angle_deg=None,
+                    yolo_cls=None,
+                    torso_xyz_cm=torso_cm,
+                )
+            )
             detected += 1
             cv2.rectangle(bgr, (x, y), (x + w, y + h), (60, 255, 110), 1)
             cv2.putText(bgr, f"{spec.case_id}:{spec.name}", (x, max(28, y - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.33, (255, 255, 255), 1, cv2.LINE_AA)
+        self._last_hsv_telemetry = hsv_rows
         return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), detected, vision_world
 
     def _render_stereo_proximity_heatmap(
@@ -766,9 +942,8 @@ def run_demo_grasp_video(
             grid, metrics = sim.step_and_capture(state)
             max_z = max(max_z, metrics["obj_z_m"])
             writer.write(cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
-            for key in ("2:Above", "4:Close Dex1", "5:Lift +20cm", "8:Release"):
-                if state.grasp_stage == key and key not in stage_snaps:
-                    stage_snaps[key] = grid.copy()
+            if state.grasp_stage in ("2:Above", "4:Close Dex1", "5:Lift +20cm", "8:Release"):
+                stage_snaps[state.grasp_stage] = grid.copy()
 
         frames: List[np.ndarray] = [
             stage_snaps.get(k, grid0) for k in ("2:Above", "4:Close Dex1", "5:Lift +20cm", "8:Release")
@@ -862,7 +1037,7 @@ def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path, cfg: LiveSensor
                 writer_ref[0] = None
         else:
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            writer_ref[0] = cv2.VideoWriter(str(mp4_path), fourcc, 24.0, (cfg.tile_w * 3, cfg.tile_h * 2))
+            writer_ref[0] = cv2.VideoWriter(str(mp4_path), fourcc, 24.0, (cfg.tile_w * 3 + cfg.panel_w, cfg.tile_h * 2))
             state.recording = True
 
     row1_btns: Tuple[Tuple[str, object], ...] = (
@@ -1003,10 +1178,11 @@ def main() -> int:
     vision_repo: Optional[str] = _parse_arg("--vision-repo", "") or None
     if vision_mode not in ("auto", "team", "hsv"):
         raise ValueError(f"Unsupported --vision '{vision_mode}'; use auto, team, or hsv")
+    enable_yolo: Optional[bool] = True if "--yolo" in sys.argv else False if "--no-yolo" in sys.argv else None
     cfg: LiveSensorConfig = LiveSensorConfig(
         vision_mode=vision_mode,
         vision_repo=vision_repo,
-        enable_yolo="--yolo" in sys.argv,
+        enable_yolo=enable_yolo,
     )
 
     if "--demo-grasp" in sys.argv:

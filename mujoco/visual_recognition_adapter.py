@@ -10,13 +10,24 @@ import numpy as np
 
 
 @dataclass(frozen=True)
+class TrackedTelemetry:
+    case_id: int
+    name: str
+    visible: bool
+    src: str
+    angle_deg: Optional[float]
+    yolo_cls: Optional[str]
+    torso_xyz_cm: Optional[Tuple[float, float, float]]
+
+
+@dataclass(frozen=True)
 class VisualRecognitionConfig:
     repo_hint: Optional[str] = None
     yolo_model: str = "yolo26n-seg"
     yolo_conf: float = 0.4
     yolo_imgsz: int = 320
     smooth_alpha: float = 0.4
-    enable_yolo: bool = False
+    enable_yolo: Optional[bool] = None
 
 
 class VisualRecognitionBridge:
@@ -28,13 +39,18 @@ class VisualRecognitionBridge:
         self._tracking: Optional[ModuleType] = None
         self._yolo: Any = None
         self._device: Any = "cpu"
+        self._yolo_status: str = "disabled"
         self._tracked: Dict[int, Any] = {}
         self._names: Dict[int, str] = {}
         self._last_sources: Dict[int, str] = {}
+        self._last_telemetry: Dict[int, TrackedTelemetry] = {}
+        self._last_yolo_raw: List[Tuple[str, float]] = []
         if self._repo_dir is not None:
             self._tracking = self._load_tracking_module(self._repo_dir)
-            if cfg.enable_yolo:
-                self._yolo, self._device = self._try_load_yolo(self._repo_dir, cfg.yolo_model)
+            if cfg.enable_yolo is not False:
+                self._yolo, self._device, self._yolo_status = self._try_load_yolo(
+                    self._repo_dir, cfg.yolo_model, bool(cfg.enable_yolo)
+                )
 
     @property
     def available(self) -> bool:
@@ -53,6 +69,18 @@ class VisualRecognitionBridge:
         return self._yolo is not None
 
     @property
+    def yolo_status(self) -> str:
+        return self._yolo_status
+
+    @property
+    def telemetry(self) -> List[TrackedTelemetry]:
+        return [self._last_telemetry[k] for k in sorted(self._last_telemetry)]
+
+    @property
+    def raw_yolo(self) -> List[Tuple[str, float]]:
+        return list(self._last_yolo_raw)
+
+    @property
     def backend_label(self) -> str:
         if not self.available:
             return "unavailable"
@@ -62,6 +90,8 @@ class VisualRecognitionBridge:
         self._tracked.clear()
         self._names.clear()
         self._last_sources.clear()
+        self._last_telemetry.clear()
+        self._last_yolo_raw.clear()
 
     def _find_repo_dir(self, explicit_hint: Optional[str]) -> Optional[pathlib.Path]:
         here: pathlib.Path = pathlib.Path(__file__).resolve().parent
@@ -97,18 +127,21 @@ class VisualRecognitionBridge:
         except (ImportError, OSError, SyntaxError, RuntimeError):
             return None
 
-    def _try_load_yolo(self, repo_dir: pathlib.Path, model_name: str) -> Tuple[Any, Any]:
+    def _try_load_yolo(self, repo_dir: pathlib.Path, model_name: str, allow_download: bool) -> Tuple[Any, Any, str]:
         weights_path: pathlib.Path = repo_dir / "models" / f"{model_name}.pt"
-        if not weights_path.is_file():
-            return None, "cpu"
+        if not allow_download and not weights_path.is_file():
+            return None, "cpu", f"no {model_name}.pt"
         try:
             import torch
             from ultralytics import YOLO
 
+            weights_path.parent.mkdir(parents=True, exist_ok=True)
             device: Any = 0 if torch.cuda.is_available() else "cpu"
-            return YOLO(str(weights_path)), device
+            model: Any = YOLO(str(weights_path))
+            dev_label: str = "cuda:0" if device == 0 else "cpu"
+            return model, device, f"{model_name} ({dev_label})"
         except (ImportError, OSError, RuntimeError):
-            return None, "cpu"
+            return None, "cpu", "no torch/ultralytics"
 
     def register_from_seeds(self, bgr: np.ndarray, seeds: Dict[int, Tuple[Tuple[int, int, int, int], str]]) -> int:
         if self._tracking is None:
@@ -164,6 +197,20 @@ class VisualRecognitionBridge:
                 )
             except (RuntimeError, ValueError, OSError):
                 dets = []
+        self._last_yolo_raw = [(str(d.cls), float(d.conf)) for d in dets]
+        for det in dets:
+            x1d, y1d, x2d, y2d = det.box
+            cv2.rectangle(vis, (int(x1d), int(y1d)), (int(x2d), int(y2d)), (255, 220, 40), 1)
+            cv2.putText(
+                vis,
+                f"YOLO:{det.cls} {det.conf:.2f}",
+                (int(x1d), min(h - 6, int(y2d) + 11)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.29,
+                (255, 220, 40),
+                1,
+                cv2.LINE_AA,
+            )
         assigned: List[Any] = self._tracking.assign_detections(objs, dets) if dets else [None] * len(objs)
 
         tray_valid: np.ndarray = (
@@ -179,10 +226,23 @@ class VisualRecognitionBridge:
 
         visible_cnt: int = 0
         vision_world: Dict[int, np.ndarray] = {}
+        self._last_telemetry.clear()
         for case_id, obj, det in zip(ordered_ids, objs, assigned):
             obj.update(gray, hsv, det, self._cfg.smooth_alpha)
-            self._last_sources[case_id] = str(obj.src)
+            src_str: str = str(obj.src)
+            self._last_sources[case_id] = src_str
+            ang_val: Optional[float] = None if obj.angle is None else float(obj.angle)
+            det_cls: Optional[str] = None if det is None else str(det.cls)
             if not obj.visible or obj.box is None or obj.poly is None:
+                self._last_telemetry[case_id] = TrackedTelemetry(
+                    case_id=case_id,
+                    name=self._names[case_id],
+                    visible=False,
+                    src=src_str,
+                    angle_deg=ang_val,
+                    yolo_cls=det_cls,
+                    torso_xyz_cm=None,
+                )
                 continue
             visible_cnt += 1
 
@@ -200,11 +260,13 @@ class VisualRecognitionBridge:
                 mask_region[y1c:y2c, x1c:x2c] = True
                 mask_region &= tray_valid
 
+            torso_cm: Optional[Tuple[float, float, float]] = None
             if np.any(mask_region):
                 pts_z: np.ndarray = p_torso[:, :, 2][mask_region]
                 z_top: float = float(np.percentile(pts_z, 92))
                 top_cap: np.ndarray = mask_region & (p_torso[:, :, 2] >= z_top - 0.006)
                 pts_use: np.ndarray = p_world[top_cap] if np.any(top_cap) else p_world[mask_region]
+                pts_t_use: np.ndarray = p_torso[top_cap] if np.any(top_cap) else p_torso[mask_region]
                 vision_world[case_id] = np.array(
                     [
                         0.5 * (float(np.min(pts_use[:, 0])) + float(np.max(pts_use[:, 0]))),
@@ -213,10 +275,30 @@ class VisualRecognitionBridge:
                     ],
                     dtype=float,
                 )
+                torso_cm = (
+                    float(np.median(pts_t_use[:, 0])) * 100.0,
+                    float(np.median(pts_t_use[:, 1])) * 100.0,
+                    float(np.median(pts_t_use[:, 2])) * 100.0,
+                )
             else:
                 cy_i: int = min(h - 1, max(0, (y1c + y2c) // 2))
                 cx_i: int = min(w - 1, max(0, (x1c + x2c) // 2))
                 vision_world[case_id] = p_world[cy_i, cx_i].copy()
+                torso_cm = (
+                    float(p_torso[cy_i, cx_i, 0]) * 100.0,
+                    float(p_torso[cy_i, cx_i, 1]) * 100.0,
+                    float(p_torso[cy_i, cx_i, 2]) * 100.0,
+                )
+
+            self._last_telemetry[case_id] = TrackedTelemetry(
+                case_id=case_id,
+                name=self._names[case_id],
+                visible=True,
+                src=src_str,
+                angle_deg=ang_val,
+                yolo_cls=det_cls,
+                torso_xyz_cm=torso_cm,
+            )
 
             color: Tuple[int, int, int] = (
                 (0, 230, 120) if obj.src == "ORB" else (0, 220, 255) if obj.src == "forme" else (255, 190, 0)

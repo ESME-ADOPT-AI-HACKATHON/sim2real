@@ -62,12 +62,17 @@ git clone git@github.com:ESME-ADOPT-AI-HACKATHON/visual-recognition.git ../visua
 ### 2. Cockpit temps réel & préhension physique en MuJoCo
 
 ```bash
-# Cockpit interactif temps réel (auto-détecte ../visual-recognition/tracking.py si présent) :
-env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 python3 mujoco/test_g1_d_live_sensors.py
+# Cockpit interactif temps réel + panneau Feedback Temps Réel (auto-détecte ../visual-recognition + .pt si présent) :
+env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 .venv/bin/python mujoco/test_g1_d_live_sensors.py --vision team --yolo
 
-# Forcer explicitement l'algo équipe visual-recognition ou un chemin précis :
-env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 python3 mujoco/test_g1_d_live_sensors.py --vision team --vision-repo ../visual-recognition
+# Sans PyTorch/YOLO (OpenCV tracking.py uniquement : GrabCut + ORB + CamShift) :
+env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 python3 mujoco/test_g1_d_live_sensors.py --vision team --no-yolo
 ```
+
+Le panneau droit **FEEDBACK TEMPS REEL** affiche en direct dans la fenêtre et dans les vidéos `.mp4` :
+- **Algo actif + YOLO26** (classes détectées sur GPU/CPU) et **FPS** réel ;
+- **Action en cours** (`SAISIE #7 -> ...`), état/course des mors **Dex1** (`OPEN`/`HOLD`), hauteur levée `dZ`, distances poignets et obstacle **LiDAR 360°** ;
+- **Tableau `#1..#9`** par instrument : source (`ORB`, `forme`, `?`, `perdu`), angle estimé (`deg`), et coordonnées 3D temps réel `(X, Y, Z)` dans `torso_link` (`cm`).
 
 **Raccourcis clavier et boutons du cockpit :**
 - **`Z / S / Q / D`** (ou flèches) : avancer / reculer / pivoter l'AGV (`Space` = stop)
@@ -85,14 +90,14 @@ env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 python3 mujoco/test_g1_d_live_sensor
 **Génération automatique d'une vidéo MP4 de préhension (mode headless/scripté) :**
 
 ```bash
-# Bras droit sur case #7 (pince_stylo) piloté par tracking.py -> mujoco/g1_d_grasp_demo.mp4 :
-python3 mujoco/test_g1_d_live_sensors.py --demo-grasp --case 7 --vision team --mp4 mujoco/g1_d_grasp_demo.mp4
+# Bras droit sur case #7 (pince_stylo) piloté par YOLO26 + tracking.py -> mujoco/g1_d_grasp_demo.mp4 :
+.venv/bin/python mujoco/test_g1_d_live_sensors.py --demo-grasp --case 7 --vision team --yolo --mp4 mujoco/g1_d_grasp_demo.mp4
 
 # Bras gauche sur case #8 (rouleau) -> mujoco/g1_d_grasp_left_demo.mp4 :
-python3 mujoco/test_g1_d_live_sensors.py --demo-grasp --case 8 --vision team --mp4 mujoco/g1_d_grasp_left_demo.mp4
+.venv/bin/python mujoco/test_g1_d_live_sensors.py --demo-grasp --case 8 --vision team --yolo --mp4 mujoco/g1_d_grasp_left_demo.mp4
 
 # Snapshot unique (mujoco/g1_d_live_sensors.png) :
-python3 mujoco/test_g1_d_live_sensors.py --snapshot --vision auto
+.venv/bin/python mujoco/test_g1_d_live_sensors.py --snapshot --vision auto --yolo
 ```
 
 ### 3. Tests vision stéréo & mouvements bras en MuJoCo
