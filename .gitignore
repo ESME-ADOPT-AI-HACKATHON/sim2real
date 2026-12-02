@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+build/
+install/
+log/
+mujoco/*.png
+simulink/**/slprj/
+simulink/**/+bus_conv_fcns/
+simulink/**/*.slxc
+simulink/**/*.mexa64
+*.autosave
+.DS_Store
