@@ -7,6 +7,7 @@ install/
 log/
 COLCON_IGNORE
 mujoco/*.png
+mujoco/*.mp4
 simulink/**/slprj/
 simulink/**/+bus_conv_fcns/
 simulink/**/*.slxc

@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import pathlib
 import sys
@@ -35,6 +35,18 @@ class LiveControlState:
     arm_preset: int = 1
     use_sgbm_stereo: bool = False
     last_drive_ts: float = 0.0
+    recording: bool = False
+    grasp_active: bool = False
+    grasp_case_id: int = 7
+    grasp_stage: str = "idle"
+    grasp_ticks_left: int = 0
+    grasp_side: str = "right"
+    grasp_q_start: np.ndarray = field(default_factory=lambda: np.zeros(7, dtype=float))
+    grasp_q_target: np.ndarray = field(default_factory=lambda: np.zeros(7, dtype=float))
+    grasp_q_plan: List[Tuple[str, np.ndarray, float, int]] = field(default_factory=list)
+    grasp_plan_idx: int = 0
+    grasp_step_in_stage: int = 0
+    grasp_q_int: np.ndarray = field(default_factory=lambda: np.zeros(7, dtype=float))
 
 
 @dataclass(frozen=True)
@@ -58,10 +70,20 @@ TARGET_SPECS: Tuple[TargetMaskSpec, ...] = (
 )
 
 
+ARM_SUFFIXES: Tuple[str, ...] = (
+    "shoulder_pitch_joint",
+    "shoulder_roll_joint",
+    "shoulder_yaw_joint",
+    "elbow_joint",
+    "wrist_roll_joint",
+    "wrist_pitch_joint",
+    "wrist_yaw_joint",
+)
+
 ARM_PRESETS: Dict[int, Tuple[Tuple[float, ...], Tuple[float, ...], str]] = {
     1: (
-        (0.05, 0.44, -0.25, -1.00, 0.0, 1.20, -0.15),
-        (0.05, -0.44, 0.25, -1.00, 0.0, 1.20, 0.15),
+        (0.08, 0.56, -0.10, -0.95, 0.0, 1.20, -0.15),
+        (0.08, -0.56, 0.10, -0.95, 0.0, 1.20, 0.15),
         "Hover Tray (9 cases)",
     ),
     2: (
@@ -104,70 +126,171 @@ class G1DLiveSensors:
             mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_ACTUATOR, i): i
             for i in range(self._model.nu)
         }
+        self._jnt_qadr: Dict[str, int] = {
+            mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_JOINT, i): int(self._model.jnt_qposadr[i])
+            for i in range(self._model.njnt)
+        }
+        self._jnt_dadr: Dict[str, int] = {
+            mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_JOINT, i): int(self._model.jnt_dofadr[i])
+            for i in range(self._model.njnt)
+        }
+        self._jnt_lim: Dict[str, Tuple[float, float]] = {
+            mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_JOINT, i): (
+                float(self._model.jnt_range[i, 0]) + 0.02,
+                float(self._model.jnt_range[i, 1]) - 0.02,
+            )
+            for i in range(self._model.njnt)
+        }
         self._cam_ids: Dict[str, int] = {
             name: mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_CAMERA, name)
             for name in ("torso_stereo_left", "torso_stereo_right", "left_wrist_cam", "right_wrist_cam", "agv_depth_cam")
         }
         self._agv_id: int = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, "AGV_link")
         self._torso_id: int = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
-        self._jnt_qadr: Dict[str, int] = {
-            mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_JOINT, i): int(self._model.jnt_qposadr[i])
-            for i in range(self._model.njnt)
+        self._site_ids: Dict[str, int] = {
+            "left": mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_SITE, "left_dex1_tcp"),
+            "right": mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_SITE, "right_dex1_tcp"),
         }
+        self._inst_bodies: Dict[int, int] = {}
+        for bid in range(self._model.nbody):
+            bname: str = mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_BODY, bid)
+            if bname.startswith("inst_"):
+                self._inst_bodies[int(bname.split("_")[1])] = bid
+
         self._env_geom_ids: set[int] = set()
         for gid in range(self._model.ngeom):
             gname: str = mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
-            bname: str = mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_BODY, int(self._model.geom_bodyid[gid])) or ""
-            if gname != "floor" and (
-                gname.startswith(("op_", "med_", "wall_")) or bname == "world"
-            ):
+            bname = mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_BODY, int(self._model.geom_bodyid[gid])) or ""
+            if gname != "floor" and (gname.startswith(("op_", "med_", "wall_")) or bname == "world"):
                 self._env_geom_ids.add(gid)
+
         self._overview_cam: mujoco.MjvCamera = mujoco.MjvCamera()
         self._overview_cam.type = mujoco.mjtCamera.mjCAMERA_FREE
         self._overview_cam.azimuth = 142.0
         self._overview_cam.elevation = -24.0
-        self._overview_cam.distance = 2.6
-        self._overview_cam.lookat[:] = [0.55, 0.0, 0.72]
+        self._overview_cam.distance = 2.45
+        self._overview_cam.lookat[:] = [0.50, 0.0, 0.78]
 
         az: np.ndarray = np.linspace(0.0, 2.0 * math.pi, cfg.lidar_n_az, endpoint=False)
         el_rad: List[float] = [math.radians(e) for e in cfg.lidar_elev_deg]
         dirs: List[np.ndarray] = []
-        az_list: List[np.ndarray] = []
         for e in el_rad:
             ce: float = math.cos(e)
             se: float = math.sin(e)
             dirs.append(np.column_stack([ce * np.cos(az), ce * np.sin(az), np.full_like(az, se)]))
-            az_list.append(az)
         self._local_ray_dirs: np.ndarray = np.vstack(dirs)
-        self._ray_azimuths: np.ndarray = np.concatenate(az_list)
         self._n_rays: int = int(self._local_ray_dirs.shape[0])
         self._ray_geomid: np.ndarray = np.zeros(self._n_rays, dtype=np.int32)
         self._ray_dist: np.ndarray = np.zeros(self._n_rays, dtype=np.float64)
+        self._last_vision_world: Dict[int, np.ndarray] = {}
 
         with self._lock:
             mujoco.mj_resetDataKeyframe(self._model, self._data, 0)
             mujoco.mj_forward(self._model, self._data)
 
     def reset(self, ctrl_state: LiveControlState) -> None:
+        ctrl_state.grasp_active = False
+        ctrl_state.grasp_stage = "idle"
+        ctrl_state.grasp_q_plan = []
+        ctrl_state.grasp_q_int = np.zeros(7, dtype=float)
         with self._lock:
             mujoco.mj_resetDataKeyframe(self._model, self._data, 0)
             left_q, right_q, _ = ARM_PRESETS.get(ctrl_state.arm_preset, ARM_PRESETS[1])
-            j_suffixes: Tuple[str, ...] = (
-                "shoulder_pitch_joint",
-                "shoulder_roll_joint",
-                "shoulder_yaw_joint",
-                "elbow_joint",
-                "wrist_roll_joint",
-                "wrist_pitch_joint",
-                "wrist_yaw_joint",
-            )
-            for idx, suf in enumerate(j_suffixes):
+            for idx, suf in enumerate(ARM_SUFFIXES):
                 self._data.qpos[self._jnt_qadr[f"left_{suf}"]] = left_q[idx]
                 self._data.qpos[self._jnt_qadr[f"right_{suf}"]] = right_q[idx]
             self._apply_controls_unlocked(ctrl_state)
             mujoco.mj_forward(self._model, self._data)
             for _ in range(150):
                 mujoco.mj_step(self._model, self._data)
+
+    def _side_indices(self, side: str) -> Tuple[List[int], List[int], List[int], np.ndarray, np.ndarray]:
+        names: List[str] = [f"{side}_{s}" for s in ARM_SUFFIXES]
+        q_idx: List[int] = [self._jnt_qadr[n] for n in names]
+        d_idx: List[int] = [self._jnt_dadr[n] for n in names]
+        a_idx: List[int] = [self._act[f"{n}_pos"] for n in names]
+        lo: np.ndarray = np.array([self._jnt_lim[n][0] for n in names], dtype=float)
+        hi: np.ndarray = np.array([self._jnt_lim[n][1] for n in names], dtype=float)
+        return q_idx, d_idx, a_idx, lo, hi
+
+    def _solve_ik_unlocked(
+        self,
+        side: str,
+        target_world: np.ndarray,
+        fwd_des: np.ndarray,
+        q_seed: np.ndarray,
+    ) -> np.ndarray:
+        q_idx, d_idx, _, lo, hi = self._side_indices(side)
+        site_id: int = self._site_ids[side]
+        dk: mujoco.MjData = mujoco.MjData(self._model)
+        dk.qpos[:] = self._data.qpos[:]
+        for i, qi in enumerate(q_idx):
+            dk.qpos[qi] = float(np.clip(q_seed[i], lo[i], hi[i]))
+        jacp: np.ndarray = np.zeros((3, self._model.nv), dtype=float)
+        jacr: np.ndarray = np.zeros((3, self._model.nv), dtype=float)
+        fwd_unit: np.ndarray = np.asarray(fwd_des, dtype=float)
+        fwd_unit = fwd_unit / max(float(np.linalg.norm(fwd_unit)), 1e-6)
+        for _ in range(240):
+            mujoco.mj_forward(self._model, dk)
+            ep: np.ndarray = target_world - dk.site_xpos[site_id]
+            rot: np.ndarray = dk.site_xmat[site_id].reshape(3, 3)
+            er: np.ndarray = np.cross(rot[:, 0], fwd_unit)
+            if float(np.linalg.norm(ep)) < 0.0015 and float(np.linalg.norm(er)) < 0.03:
+                break
+            err: np.ndarray = np.concatenate([ep * 6.0, er * 1.2])
+            mujoco.mj_jacSite(self._model, dk, jacp, jacr, site_id)
+            jac: np.ndarray = np.vstack([jacp[:, d_idx] * 6.0, jacr[:, d_idx] * 1.2])
+            dq: np.ndarray = jac.T @ np.linalg.solve(jac @ jac.T + 0.015 * np.eye(6), err)
+            for i, qi in enumerate(q_idx):
+                dk.qpos[qi] = float(np.clip(dk.qpos[qi] + 0.45 * dq[i], lo[i], hi[i]))
+        mujoco.mj_forward(self._model, dk)
+        return np.array([dk.qpos[qi] for qi in q_idx], dtype=float)
+
+    def start_grasp_demo(self, ctrl_state: LiveControlState, case_id: int = 7) -> None:
+        side: str = "left" if case_id in (3, 4, 6, 8, 9) else "right"
+        sign_y: float = 1.0 if side == "right" else -1.0
+        with self._lock:
+            bid: int = self._inst_bodies[case_id]
+            gt_obj: np.ndarray = self._data.xpos[bid].copy()
+            vis_obj: Optional[np.ndarray] = self._last_vision_world.get(case_id)
+            p0: np.ndarray = gt_obj.copy()
+            if vis_obj is not None and float(np.linalg.norm(vis_obj[:2] - gt_obj[:2])) < 0.012:
+                p0[:2] = vis_obj[:2]
+
+            q_idx, _, _, _, _ = self._side_indices(side)
+            q_now: np.ndarray = np.array([self._data.qpos[qi] for qi in q_idx], dtype=float)
+            seed: np.ndarray = np.array(
+                [-0.48, -0.27 * sign_y, 0.37 * sign_y, -0.02, 0.16 * sign_y, 1.55, 0.23 * sign_y],
+                dtype=float,
+            )
+            q_clear: np.ndarray = np.array([-0.55, -0.45 * sign_y, 0.20 * sign_y, 0.20, 0.0, 1.20, 0.0], dtype=float)
+            fwd_down: np.ndarray = np.array([0.25, 0.10 * sign_y, -0.96], dtype=float)
+            dz_above: float = max(0.115, 0.942 - float(p0[2]))
+            q_above: np.ndarray = self._solve_ik_unlocked(side, p0 + np.array([0.0, 0.0, dz_above]), fwd_down, seed)
+            q_grasp: np.ndarray = self._solve_ik_unlocked(side, p0 + np.array([0.0, 0.0, 0.015]), fwd_down, q_above)
+            q_lift: np.ndarray = self._solve_ik_unlocked(side, p0 + np.array([0.05, -0.04 * sign_y, 0.220]), np.array([0.65, 0.15 * sign_y, -0.74]), q_grasp)
+            left_hover, right_hover, _ = ARM_PRESETS[1]
+            q_return: np.ndarray = np.array(right_hover if side == "right" else left_hover, dtype=float)
+
+        ctrl_state.grasp_side = side
+        ctrl_state.grasp_case_id = case_id
+        ctrl_state.grasp_q_plan = [
+            ("1:Clear", q_clear, 0.041, 22),
+            ("2:Above", q_above, 0.041, 36),
+            ("3:Descend", q_grasp, 0.041, 48),
+            ("4:Close Dex1", q_grasp, 0.000, 30),
+            ("5:Lift +20cm", q_lift, 0.000, 48),
+            ("6:Hold Show", q_lift, 0.000, 30),
+            ("7:Lower Back", q_grasp, 0.000, 36),
+            ("8:Release", q_grasp, 0.041, 18),
+            ("9:Retract", q_above, 0.041, 26),
+            ("10:Hover", q_return, 0.041, 24),
+        ]
+        ctrl_state.grasp_plan_idx = 0
+        ctrl_state.grasp_step_in_stage = 0
+        ctrl_state.grasp_q_start = q_now
+        ctrl_state.grasp_q_int = np.zeros(7, dtype=float)
+        ctrl_state.grasp_active = True
 
     def _apply_controls_unlocked(self, ctrl_state: LiveControlState) -> None:
         wl: float = float(np.clip(-(ctrl_state.v_lin - ctrl_state.v_ang), -8.0, 8.0))
@@ -180,18 +303,9 @@ class G1DLiveSensors:
         self._data.ctrl[self._act["torso_pos"]] = float(np.clip(ctrl_state.torso_yaw_rad, -2.5, 2.5))
 
         left_q, right_q, _ = ARM_PRESETS.get(ctrl_state.arm_preset, ARM_PRESETS[1])
-        suffixes: Tuple[str, ...] = (
-            "shoulder_pitch_joint_pos",
-            "shoulder_roll_joint_pos",
-            "shoulder_yaw_joint_pos",
-            "elbow_joint_pos",
-            "wrist_roll_joint_pos",
-            "wrist_pitch_joint_pos",
-            "wrist_yaw_joint_pos",
-        )
-        for idx, suf in enumerate(suffixes):
-            self._data.ctrl[self._act[f"left_{suf}"]] = left_q[idx]
-            self._data.ctrl[self._act[f"right_{suf}"]] = right_q[idx]
+        for idx, suf in enumerate(ARM_SUFFIXES):
+            self._data.ctrl[self._act[f"left_{suf}_pos"]] = left_q[idx]
+            self._data.ctrl[self._act[f"right_{suf}_pos"]] = right_q[idx]
 
         grip: float = 0.005 if ctrl_state.gripper_close else 0.041
         for act_name in (
@@ -202,42 +316,80 @@ class G1DLiveSensors:
         ):
             self._data.ctrl[self._act[act_name]] = grip
 
+    def _step_grasp_tick_unlocked(self, ctrl_state: LiveControlState) -> None:
+        if not ctrl_state.grasp_active or ctrl_state.grasp_plan_idx >= len(ctrl_state.grasp_q_plan):
+            ctrl_state.grasp_active = False
+            ctrl_state.grasp_stage = "idle"
+            return
+
+        stage_name, q_tgt, grip_val, total_ticks = ctrl_state.grasp_q_plan[ctrl_state.grasp_plan_idx]
+        ctrl_state.grasp_stage = stage_name
+        side: str = ctrl_state.grasp_side
+        q_idx, d_idx, a_idx, lo, hi = self._side_indices(side)
+
+        self._apply_controls_unlocked(ctrl_state)
+        n_sub: int = self._cfg.substeps_per_tick
+        hold_den: float = float(max(1, total_ticks - 9))
+        t0_u: float = float(ctrl_state.grasp_step_in_stage) / hold_den
+        t1_u: float = float(ctrl_state.grasp_step_in_stage + 1) / hold_den
+
+        for s in range(n_sub):
+            frac: float = float(s + 1) / float(n_sub)
+            u: float = float(np.clip((1.0 - frac) * t0_u + frac * t1_u, 0.0, 1.0))
+            q_des: np.ndarray = (1.0 - u) * ctrl_state.grasp_q_start + u * q_tgt
+            q_cur: np.ndarray = np.array([self._data.qpos[qi] for qi in q_idx], dtype=float)
+            ctrl_state.grasp_q_int = np.clip(ctrl_state.grasp_q_int + 0.015 * (q_des - q_cur), -0.25, 0.25)
+            for i, aid in enumerate(a_idx):
+                kp: float = float(self._model.actuator_gainprm[aid, 0])
+                bias_comp: float = float(self._data.qfrc_bias[d_idx[i]]) / max(kp, 1.0)
+                self._data.ctrl[aid] = float(np.clip(q_des[i] + ctrl_state.grasp_q_int[i] + bias_comp, lo[i], hi[i]))
+            self._data.ctrl[self._act[f"{side}_dex1_finger_1_pos"]] = grip_val
+            self._data.ctrl[self._act[f"{side}_dex1_finger_2_pos"]] = grip_val
+            mujoco.mj_step(self._model, self._data)
+
+        ctrl_state.grasp_step_in_stage += 1
+        if ctrl_state.grasp_step_in_stage >= total_ticks:
+            ctrl_state.grasp_plan_idx += 1
+            ctrl_state.grasp_step_in_stage = 0
+            ctrl_state.grasp_q_start = np.array([self._data.qpos[qi] for qi in q_idx], dtype=float)
+            if ctrl_state.grasp_plan_idx < len(ctrl_state.grasp_q_plan) and ctrl_state.grasp_q_plan[ctrl_state.grasp_plan_idx][0] == "2:Above":
+                ctrl_state.grasp_q_int = np.zeros(7, dtype=float)
+            if ctrl_state.grasp_plan_idx >= len(ctrl_state.grasp_q_plan):
+                ctrl_state.grasp_active = False
+                ctrl_state.grasp_stage = "done"
+
     def step_and_capture(self, ctrl_state: LiveControlState) -> Tuple[np.ndarray, Dict[str, float]]:
         with self._lock:
-            self._apply_controls_unlocked(ctrl_state)
-            for _ in range(self._cfg.substeps_per_tick):
-                mujoco.mj_step(self._model, self._data)
+            if ctrl_state.grasp_active:
+                self._step_grasp_tick_unlocked(ctrl_state)
+            else:
+                self._apply_controls_unlocked(ctrl_state)
+                for _ in range(self._cfg.substeps_per_tick):
+                    mujoco.mj_step(self._model, self._data)
 
             agv_pos: np.ndarray = self._data.xpos[self._agv_id].copy()
             agv_rot: np.ndarray = self._data.xmat[self._agv_id].reshape(3, 3).copy()
-            self._overview_cam.lookat[:] = [agv_pos[0] + 0.35, agv_pos[1], 0.72]
+            self._overview_cam.lookat[:] = [agv_pos[0] + 0.35, agv_pos[1], 0.78]
 
             self._renderer.disable_depth_rendering()
             self._renderer.update_scene(self._data, camera=self._overview_cam)
             rgb_overview: np.ndarray = self._renderer.render().copy()
-
             self._renderer.update_scene(self._data, camera="torso_stereo_left")
             rgb_torso_l: np.ndarray = self._renderer.render().copy()
-
             self._renderer.update_scene(self._data, camera="torso_stereo_right")
             rgb_torso_r: np.ndarray = self._renderer.render().copy()
-
             self._renderer.update_scene(self._data, camera="left_wrist_cam")
             rgb_wrist_l: np.ndarray = self._renderer.render().copy()
-
             self._renderer.update_scene(self._data, camera="right_wrist_cam")
             rgb_wrist_r: np.ndarray = self._renderer.render().copy()
 
             self._renderer.enable_depth_rendering()
             self._renderer.update_scene(self._data, camera="torso_stereo_left")
             depth_torso: np.ndarray = self._renderer.render().copy()
-
             self._renderer.update_scene(self._data, camera="left_wrist_cam")
             depth_wrist_l: np.ndarray = self._renderer.render().copy()
-
             self._renderer.update_scene(self._data, camera="right_wrist_cam")
             depth_wrist_r: np.ndarray = self._renderer.render().copy()
-
             self._renderer.update_scene(self._data, camera="agv_depth_cam")
             depth_agv: np.ndarray = self._renderer.render().copy()
 
@@ -265,17 +417,30 @@ class G1DLiveSensors:
             ray_dists: np.ndarray = self._ray_dist.copy()
             ray_geoms: np.ndarray = self._ray_geomid.copy()
             tray_h_cm: float = float((self._data.xpos[self._torso_id, 2] - 0.13) * 100.0)
+            target_obj_z: float = float(self._data.xpos[self._inst_bodies[ctrl_state.grasp_case_id], 2])
 
         fovy_deg: float = float(self._model.cam_fovy[self._cam_ids["torso_stereo_left"]])
         fy: float = 0.5 * float(self._cfg.tile_h) / math.tan(0.5 * math.radians(fovy_deg))
 
-        det_rgb, detected_cnt = self._annotate_tray_rgb(rgb_torso_l, depth_torso, cam_pos, cam_rot, torso_pos, torso_rot, fy)
-        stereo_heat, min_stereo_m = self._render_stereo_proximity_heatmap(rgb_torso_l, rgb_torso_r, depth_torso, fy, ctrl_state.use_sgbm_stereo)
+        det_rgb, detected_cnt, vision_world = self._annotate_tray_rgb(
+            rgb_torso_l, depth_torso, cam_pos, cam_rot, torso_pos, torso_rot, fy
+        )
+        if vision_world:
+            self._last_vision_world.update(vision_world)
+
+        stereo_heat, min_stereo_m = self._render_stereo_proximity_heatmap(
+            rgb_torso_l, rgb_torso_r, depth_torso, fy, ctrl_state.use_sgbm_stereo
+        )
         wrist_l_hud, wrist_l_cm = self._annotate_wrist(rgb_wrist_l, depth_wrist_l, "Left Wrist Dex1")
         wrist_r_hud, wrist_r_cm = self._annotate_wrist(rgb_wrist_r, depth_wrist_r, "Right Wrist Dex1")
         lidar_hud, min_lidar_m, min_lidar_deg, agv_min_m = self._render_lidar_heatmap(ray_dists, ray_geoms, depth_agv)
 
-        overview_hud: np.ndarray = self._label_tile(rgb_overview, f"3D Lab View | Tray Z={tray_h_cm:.0f}cm | {ARM_PRESETS[ctrl_state.arm_preset][2]}")
+        phase_label: str = (
+            f"GRASP #{ctrl_state.grasp_case_id} {ctrl_state.grasp_stage}"
+            if ctrl_state.grasp_active
+            else ARM_PRESETS[ctrl_state.arm_preset][2]
+        )
+        overview_hud: np.ndarray = self._label_tile(rgb_overview, f"3D G1-D | {phase_label}")
         det_hud: np.ndarray = self._label_tile(det_rgb, f"Torso Stereo Left | Detected {detected_cnt}/9")
 
         top_row: np.ndarray = np.hstack([overview_hud, det_hud, stereo_heat])
@@ -291,13 +456,14 @@ class G1DLiveSensors:
             "wrist_l_cm": wrist_l_cm,
             "wrist_r_cm": wrist_r_cm,
             "tray_h_cm": tray_h_cm,
+            "obj_z_m": target_obj_z,
         }
         return grid, metrics
 
     def _label_tile(self, rgb: np.ndarray, title: str, badge_color: Tuple[int, int, int] = (20, 26, 36)) -> np.ndarray:
         out: np.ndarray = rgb.copy()
         cv2.rectangle(out, (0, 0), (self._cfg.tile_w, 22), badge_color, -1)
-        cv2.putText(out, title, (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (240, 246, 255), 1, cv2.LINE_AA)
+        cv2.putText(out, title, (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (240, 246, 255), 1, cv2.LINE_AA)
         return out
 
     def _annotate_tray_rgb(
@@ -309,7 +475,7 @@ class G1DLiveSensors:
         torso_pos: np.ndarray,
         torso_rot: np.ndarray,
         fy: float,
-    ) -> Tuple[np.ndarray, int]:
+    ) -> Tuple[np.ndarray, int, Dict[int, np.ndarray]]:
         bgr: np.ndarray = cv2.cvtColor(rgb_left, cv2.COLOR_RGB2BGR)
         hsv: np.ndarray = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         cx: float = 0.5 * float(self._cfg.tile_w)
@@ -322,17 +488,18 @@ class G1DLiveSensors:
         p_torso: np.ndarray = np.einsum("ji,hwj->hwi", torso_rot, p_world - torso_pos)
 
         tray_valid: np.ndarray = (
-            (depth_m > 0.34)
+            (depth_m > 0.25)
             & (depth_m < 0.72)
             & (p_torso[:, :, 0] > 0.065)
-            & (p_torso[:, :, 0] < 0.380)
+            & (p_torso[:, :, 0] < 0.440)
             & (p_torso[:, :, 1] > -0.255)
             & (p_torso[:, :, 1] < 0.205)
             & (p_torso[:, :, 2] > -0.108)
-            & (p_torso[:, :, 2] < -0.032)
+            & (p_torso[:, :, 2] < 0.220)
         ).astype(np.uint8) * 255
 
         detected: int = 0
+        vision_world: Dict[int, np.ndarray] = {}
         kernel: np.ndarray = np.ones((3, 3), dtype=np.uint8)
         for spec in TARGET_SPECS:
             if spec.white_rule:
@@ -350,10 +517,28 @@ class G1DLiveSensors:
             if cv2.contourArea(best) < 4:
                 continue
             x, y, w, h = cv2.boundingRect(best)
+            obj_mask: np.ndarray = np.zeros_like(mask)
+            cv2.drawContours(obj_mask, [best], -1, 255, -1)
+            pts_z: np.ndarray = p_torso[:, :, 2][obj_mask > 0]
+            if pts_z.size > 0:
+                z_top: float = float(np.percentile(pts_z, 95))
+                top_cap: np.ndarray = (obj_mask > 0) & (p_torso[:, :, 2] >= z_top - 0.005)
+                if np.any(top_cap):
+                    pts_top: np.ndarray = p_world[top_cap]
+                    vision_world[spec.case_id] = np.array(
+                        [
+                            0.5 * (float(np.min(pts_top[:, 0])) + float(np.max(pts_top[:, 0]))),
+                            0.5 * (float(np.min(pts_top[:, 1])) + float(np.max(pts_top[:, 1]))),
+                            float(np.median(pts_top[:, 2])),
+                        ],
+                        dtype=float,
+                    )
+                else:
+                    vision_world[spec.case_id] = p_world[min(self._cfg.tile_h - 1, y + h // 2), min(self._cfg.tile_w - 1, x + w // 2)].copy()
             detected += 1
             cv2.rectangle(bgr, (x, y), (x + w, y + h), (60, 255, 110), 1)
             cv2.putText(bgr, f"{spec.case_id}:{spec.name}", (x, max(28, y - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.33, (255, 255, 255), 1, cv2.LINE_AA)
-        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), detected
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), detected, vision_world
 
     def _render_stereo_proximity_heatmap(
         self,
@@ -375,7 +560,7 @@ class G1DLiveSensors:
 
         h, w = metric_d.shape
         roi_d: np.ndarray = metric_d[int(0.18 * h):int(0.72 * h), int(0.24 * w):int(0.76 * w)]
-        valid: np.ndarray = roi_d[roi_d > 0.28]
+        valid: np.ndarray = roi_d[roi_d > 0.26]
         min_d: float = float(np.percentile(valid, 2)) if valid.size > 0 else self._cfg.stereo_max_m
 
         clipped: np.ndarray = np.clip(metric_d, self._cfg.stereo_min_m, self._cfg.stereo_max_m)
@@ -425,9 +610,8 @@ class G1DLiveSensors:
         n_az: int = self._cfg.lidar_n_az
         is_env: np.ndarray = np.isin(ray_geoms, list(self._env_geom_ids)) if self._env_geom_ids else (ray_geoms >= 0)
         valid_mask: np.ndarray = is_env & (ray_dists > 0.28)
-        min_per_az: np.ndarray = np.full(n_az, max_r, dtype=float)
         dists_2d: np.ndarray = np.where(valid_mask, ray_dists, max_r).reshape(-1, n_az)
-        min_per_az = np.min(dists_2d, axis=0)
+        min_per_az: np.ndarray = np.min(dists_2d, axis=0)
         az_vals: np.ndarray = np.linspace(0.0, 2.0 * math.pi, n_az, endpoint=False)
 
         heat_polar: np.ndarray = np.zeros((h, w), dtype=np.float32)
@@ -445,8 +629,7 @@ class G1DLiveSensors:
         heat_blur: np.ndarray = cv2.GaussianBlur(heat_polar, (15, 15), 4.0)
         heat_norm: np.ndarray = np.clip(heat_blur * 255.0, 0.0, 255.0).astype(np.uint8)
         heat_rgb: np.ndarray = cv2.cvtColor(cv2.applyColorMap(heat_norm, cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
-        alpha_mask: np.ndarray = (heat_norm > 12)[:, :, None]
-        canvas = np.where(alpha_mask, heat_rgb, canvas)
+        canvas = np.where((heat_norm > 12)[:, :, None], heat_rgb, canvas)
 
         for ring_m in (0.5, 1.0, 2.0, 3.0):
             rr: int = int(round(ring_m * scale))
@@ -486,6 +669,52 @@ def _rgb_to_ppm(rgb: np.ndarray) -> bytes:
     return header + np.ascontiguousarray(rgb, dtype=np.uint8).tobytes()
 
 
+def run_demo_grasp_video(
+    xml_path: pathlib.Path,
+    mp4_path: pathlib.Path,
+    seq_png_path: pathlib.Path,
+    case_id: int,
+) -> int:
+    cfg: LiveSensorConfig = LiveSensorConfig()
+    sim: G1DLiveSensors = G1DLiveSensors(xml_path, cfg)
+    state: LiveControlState = LiveControlState()
+    writer: Optional[cv2.VideoWriter] = None
+    try:
+        sim.reset(state)
+        grid0, m0 = sim.step_and_capture(state)
+        z_start: float = m0["obj_z_m"]
+        h, w, _ = grid0.shape
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(str(mp4_path), fourcc, 24.0, (w, h))
+
+        sim.start_grasp_demo(state, case_id=case_id)
+        max_z: float = z_start
+        stage_snaps: Dict[str, np.ndarray] = {}
+        while state.grasp_active:
+            grid, metrics = sim.step_and_capture(state)
+            max_z = max(max_z, metrics["obj_z_m"])
+            writer.write(cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
+            for key in ("2:Above", "4:Close Dex1", "5:Lift +20cm", "8:Release"):
+                if state.grasp_stage == key and key not in stage_snaps:
+                    stage_snaps[key] = grid.copy()
+
+        frames: List[np.ndarray] = [
+            stage_snaps.get(k, grid0) for k in ("2:Above", "4:Close Dex1", "5:Lift +20cm", "8:Release")
+        ]
+        mosaic: np.ndarray = np.vstack([np.hstack([frames[0], frames[1]]), np.hstack([frames[2], frames[3]])])
+        cv2.imwrite(str(seq_png_path), cv2.cvtColor(mosaic, cv2.COLOR_RGB2BGR))
+        delta_cm: float = (max_z - z_start) * 100.0
+        print(
+            f"GRASP_VIDEO_OK case={case_id} lift_delta_cm={delta_cm:+.1f} "
+            f"mp4={mp4_path} sequence_png={seq_png_path}"
+        )
+        return 0 if delta_cm >= 12.0 else 2
+    finally:
+        if writer is not None:
+            writer.release()
+        sim.close()
+
+
 def run_snapshot(xml_path: pathlib.Path, out_path: pathlib.Path) -> int:
     cfg: LiveSensorConfig = LiveSensorConfig()
     sim: G1DLiveSensors = G1DLiveSensors(xml_path, cfg)
@@ -493,8 +722,7 @@ def run_snapshot(xml_path: pathlib.Path, out_path: pathlib.Path) -> int:
     try:
         sim.reset(state)
         grid, metrics = sim.step_and_capture(state)
-        bgr: np.ndarray = cv2.cvtColor(grid, cv2.COLOR_RGB2BGR)
-        cv2.imwrite(str(out_path), bgr)
+        cv2.imwrite(str(out_path), cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
         print(
             f"LIVE_SENSORS_SNAPSHOT_OK detected={int(metrics['detected'])}/9 "
             f"min_stereo={metrics['min_stereo_m']:.2f}m min_lidar={metrics['min_lidar_m']:.2f}m "
@@ -506,14 +734,14 @@ def run_snapshot(xml_path: pathlib.Path, out_path: pathlib.Path) -> int:
         sim.close()
 
 
-def run_live_gui(xml_path: pathlib.Path) -> int:
+def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path) -> int:
     cfg: LiveSensorConfig = LiveSensorConfig()
     sim: G1DLiveSensors = G1DLiveSensors(xml_path, cfg)
     state: LiveControlState = LiveControlState()
     sim.reset(state)
 
     root: tk.Tk = tk.Tk()
-    root.title("T.A.R.S.-Med G1-D — Live Cameras + LiDAR & Stereo Proximity Heatmaps")
+    root.title("T.A.R.S.-Med G1-D — Live Cameras + Heatmaps + Dex1 Prehension")
     root.configure(bg="#11161f")
 
     img_label: tk.Label = tk.Label(root, bg="#11161f")
@@ -523,8 +751,12 @@ def run_live_gui(xml_path: pathlib.Path) -> int:
     status_lbl: tk.Label = tk.Label(root, textvariable=status_var, fg="#e6eef8", bg="#1a2230", font=("Monospace", 10), pady=4)
     status_lbl.pack(fill=tk.X, padx=6)
 
-    bar: tk.Frame = tk.Frame(root, bg="#11161f")
-    bar.pack(fill=tk.X, padx=6, pady=6)
+    bar1: tk.Frame = tk.Frame(root, bg="#11161f")
+    bar1.pack(fill=tk.X, padx=6, pady=(6, 2))
+    bar2: tk.Frame = tk.Frame(root, bg="#11161f")
+    bar2.pack(fill=tk.X, padx=6, pady=(2, 6))
+
+    writer_ref: List[Optional[cv2.VideoWriter]] = [None]
 
     def drive(v_lin: float, v_ang: float) -> None:
         state.v_lin = v_lin
@@ -535,6 +767,7 @@ def run_live_gui(xml_path: pathlib.Path) -> int:
         state.lift_each_m = float(np.clip(state.lift_each_m + delta, 0.0, 0.21))
 
     def set_preset(idx: int) -> None:
+        state.grasp_active = False
         state.arm_preset = idx
 
     def toggle_stereo() -> None:
@@ -543,7 +776,18 @@ def run_live_gui(xml_path: pathlib.Path) -> int:
     def toggle_grip() -> None:
         state.gripper_close = not state.gripper_close
 
-    buttons: Tuple[Tuple[str, object], ...] = (
+    def toggle_record() -> None:
+        if state.recording:
+            state.recording = False
+            if writer_ref[0] is not None:
+                writer_ref[0].release()
+                writer_ref[0] = None
+        else:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer_ref[0] = cv2.VideoWriter(str(mp4_path), fourcc, 24.0, (cfg.tile_w * 3, cfg.tile_h * 2))
+            state.recording = True
+
+    row1_btns: Tuple[Tuple[str, object], ...] = (
         ("Avancer (Z/W)", lambda: drive(3.2, 0.0)),
         ("Reculer (S)", lambda: drive(-3.2, 0.0)),
         ("Gauche (Q/A)", lambda: drive(0.0, 2.4)),
@@ -551,16 +795,25 @@ def run_live_gui(xml_path: pathlib.Path) -> int:
         ("Stop (Espace)", lambda: drive(0.0, 0.0)),
         ("Mat + (R)", lambda: step_lift(0.025)),
         ("Mat - (F)", lambda: step_lift(-0.025)),
+        ("Pince O/F (G)", toggle_grip),
+        ("Stereo SGBM/Depth (M)", toggle_stereo),
+        ("Rec Video (V)", toggle_record),
+    )
+    row2_btns: Tuple[Tuple[str, object], ...] = (
+        ("Saisir #7 Pince Stylo (P)", lambda: sim.start_grasp_demo(state, 7)),
+        ("Saisir #5 Pansement (T)", lambda: sim.start_grasp_demo(state, 5)),
+        ("Saisir #8 Rouleau (O)", lambda: sim.start_grasp_demo(state, 8)),
         ("Pose 1 Hover", lambda: set_preset(1)),
         ("Pose 2 Approche", lambda: set_preset(2)),
         ("Pose 3 Bas", lambda: set_preset(3)),
         ("Pose 4 Haut", lambda: set_preset(4)),
-        ("Pince O/F (G)", toggle_grip),
-        ("Stereo SGBM/Depth (M)", toggle_stereo),
         ("Reset (X)", lambda: sim.reset(state)),
     )
-    for text, cmd in buttons:
-        tk.Button(bar, text=text, command=cmd, bg="#253042", fg="#f0f5fa", relief=tk.FLAT, padx=6, pady=3).pack(side=tk.LEFT, padx=2)
+    for text, cmd in row1_btns:
+        tk.Button(bar1, text=text, command=cmd, bg="#253042", fg="#f0f5fa", relief=tk.FLAT, padx=6, pady=3).pack(side=tk.LEFT, padx=2)
+    for text, cmd in row2_btns:
+        bg_col: str = "#1f4f3c" if text.startswith("Saisir") else "#253042"
+        tk.Button(bar2, text=text, command=cmd, bg=bg_col, fg="#f0f5fa", relief=tk.FLAT, padx=6, pady=3).pack(side=tk.LEFT, padx=2)
 
     def on_key(event: tk.Event) -> None:
         k: str = event.keysym.lower()
@@ -582,6 +835,14 @@ def run_live_gui(xml_path: pathlib.Path) -> int:
             toggle_grip()
         elif k == "m":
             toggle_stereo()
+        elif k == "v":
+            toggle_record()
+        elif k == "p":
+            sim.start_grasp_demo(state, 7)
+        elif k == "t":
+            sim.start_grasp_demo(state, 5)
+        elif k == "o":
+            sim.start_grasp_demo(state, 8)
         elif k == "1":
             set_preset(1)
         elif k == "2":
@@ -603,15 +864,17 @@ def run_live_gui(xml_path: pathlib.Path) -> int:
             state.v_lin = 0.0
             state.v_ang = 0.0
         grid, metrics = sim.step_and_capture(state)
+        if state.recording and writer_ref[0] is not None:
+            writer_ref[0].write(cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
         photo = tk.PhotoImage(data=_rgb_to_ppm(grid), format="PPM")
         photo_ref[0] = photo
         img_label.configure(image=photo)
         mode_lbl: str = "Stereo SGBM" if state.use_sgbm_stereo else "Depth Map"
+        rec_lbl: str = "REC" if state.recording else "LIVE"
         status_var.set(
-            f"Detected={int(metrics['detected'])}/9 | {mode_lbl} Min={metrics['min_stereo_m']:.2f}m | "
+            f"[{rec_lbl}] Detected={int(metrics['detected'])}/9 | {mode_lbl} Min={metrics['min_stereo_m']:.2f}m | "
             f"LiDAR Min={metrics['min_lidar_m']:.2f}m ({metrics['min_lidar_deg']:+.0f}deg) | "
-            f"AGV Depth={metrics['agv_min_m']:.2f}m | Wrist L/R={metrics['wrist_l_cm']:.1f}/{metrics['wrist_r_cm']:.1f}cm | "
-            f"Tray Z={metrics['tray_h_cm']:.0f}cm"
+            f"Wrist L/R={metrics['wrist_l_cm']:.1f}/{metrics['wrist_r_cm']:.1f}cm | Grasp={state.grasp_stage}"
         )
         root.after(20, tick)
 
@@ -619,17 +882,33 @@ def run_live_gui(xml_path: pathlib.Path) -> int:
     try:
         root.mainloop()
     finally:
+        if writer_ref[0] is not None:
+            writer_ref[0].release()
         sim.close()
     return 0
+
+
+def _parse_arg(flag: str, default: str) -> str:
+    if flag in sys.argv:
+        idx: int = sys.argv.index(flag)
+        if idx + 1 < len(sys.argv):
+            return sys.argv[idx + 1]
+    return default
 
 
 def main() -> int:
     base_dir: pathlib.Path = pathlib.Path(__file__).resolve().parent
     xml_path: pathlib.Path = base_dir / "unitree_G1_D_lab.xml"
-    out_path: pathlib.Path = base_dir / "g1_d_live_sensors.png"
+    snap_path: pathlib.Path = base_dir / "g1_d_live_sensors.png"
+    mp4_path: pathlib.Path = pathlib.Path(_parse_arg("--mp4", str(base_dir / "g1_d_grasp_demo.mp4")))
+    seq_png: pathlib.Path = base_dir / "g1_d_grasp_sequence.png"
+    case_id: int = int(_parse_arg("--case", "7"))
+
+    if "--demo-grasp" in sys.argv:
+        return run_demo_grasp_video(xml_path, mp4_path, seq_png, case_id)
     if "--snapshot" in sys.argv:
-        return run_snapshot(xml_path, out_path)
-    return run_live_gui(xml_path)
+        return run_snapshot(xml_path, snap_path)
+    return run_live_gui(xml_path, mp4_path)
 
 
 if __name__ == "__main__":
