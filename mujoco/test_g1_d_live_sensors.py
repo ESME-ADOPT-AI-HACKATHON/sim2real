@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+import json
 import math
 import pathlib
 import signal
@@ -6,7 +7,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import mujoco
 import numpy as np
@@ -14,6 +15,7 @@ import numpy as np
 if str(pathlib.Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+from dds_bridge import DdsBridgeConfig, DdsSnapshotStats, G1DDdsBridge
 from visual_recognition_adapter import TrackedTelemetry, VisualRecognitionBridge, VisualRecognitionConfig
 
 
@@ -30,9 +32,11 @@ class LiveSensorConfig:
     stereo_baseline_m: float = 0.055
     stereo_max_m: float = 1.6
     stereo_min_m: float = 0.22
-    vision_mode: str = "auto"
     vision_repo: Optional[str] = None
     enable_yolo: Optional[bool] = None
+    dds_enabled: bool = True
+    dds_domain: int = 0
+    dds_iface: str = "lo"
 
 
 @dataclass
@@ -44,7 +48,6 @@ class LiveControlState:
     gripper_close: bool = False
     arm_preset: int = 1
     use_sgbm_stereo: bool = False
-    use_team_vision: bool = True
     last_drive_ts: float = 0.0
     recording: bool = False
     grasp_active: bool = False
@@ -61,24 +64,52 @@ class LiveControlState:
 
 
 @dataclass(frozen=True)
-class TargetMaskSpec:
+class TrayCaseSpec:
     case_id: int
     name: str
-    hsv_ranges: Tuple[Tuple[Tuple[int, int, int], Tuple[int, int, int]], ...]
-    white_rule: bool = False
+    short_name: str
+    centre_torse_xy: Tuple[float, float]
+    cyl_diam_m: float
+    cyl_height_m: float
+    plateau_z_m: float
+    side: str
 
 
-TARGET_SPECS: Tuple[TargetMaskSpec, ...] = (
-    TargetMaskSpec(1, "seringue", (((86, 120, 90), (102, 255, 255)),)),
-    TargetMaskSpec(2, "gaz", (), white_rule=True),
-    TargetMaskSpec(3, "gants", (((106, 130, 80), (123, 255, 255)),)),
-    TargetMaskSpec(4, "pans_comp", (((0, 130, 80), (6, 255, 255)), ((174, 130, 80), (179, 255, 255)))),
-    TargetMaskSpec(5, "pans_thor", (((50, 110, 70), (80, 255, 255)),)),
-    TargetMaskSpec(6, "aiguille", (((10, 140, 100), (22, 255, 255)),)),
-    TargetMaskSpec(7, "pince", (((24, 130, 100), (36, 255, 255)),)),
-    TargetMaskSpec(8, "rouleau", (((126, 100, 70), (146, 255, 255)),)),
-    TargetMaskSpec(9, "ciseaux", (((155, 110, 80), (172, 255, 255)),)),
-)
+SHORT_CASE_NAMES: Dict[int, str] = {
+    1: "seringue",
+    2: "gaz",
+    3: "gants",
+    4: "pans_comp",
+    5: "pans_thor",
+    6: "aiguille",
+    7: "pince",
+    8: "rouleau",
+    9: "ciseaux",
+}
+
+
+def load_tray_cases(json_path: pathlib.Path) -> Tuple[TrayCaseSpec, ...]:
+    raw: Dict[str, Any] = json.loads(json_path.read_text(encoding="utf-8"))
+    plateau_z: float = float(raw["plateau_dans_torse"][2])
+    specs: List[TrayCaseSpec] = []
+    for key in sorted(raw["cases"], key=lambda k: int(k)):
+        cid: int = int(key)
+        entry: Dict[str, Any] = raw["cases"][key]
+        xt, yt = entry["centre_torse"]
+        diam, h_cyl = entry["cylindre"]
+        specs.append(
+            TrayCaseSpec(
+                case_id=cid,
+                name=str(entry["nom"]),
+                short_name=SHORT_CASE_NAMES.get(cid, str(entry["nom"])[:10]),
+                centre_torse_xy=(float(xt), float(yt)),
+                cyl_diam_m=float(diam),
+                cyl_height_m=float(h_cyl),
+                plateau_z_m=plateau_z,
+                side="right" if entry["bras"] == "droite" else "left",
+            )
+        )
+    return tuple(specs)
 
 
 ARM_SUFFIXES: Tuple[str, ...] = (
@@ -194,15 +225,24 @@ class G1DLiveSensors:
         self._ray_geomid: np.ndarray = np.zeros(self._n_rays, dtype=np.int32)
         self._ray_dist: np.ndarray = np.zeros(self._n_rays, dtype=np.float64)
         self._last_vision_world: Dict[int, np.ndarray] = {}
-        self._last_hsv_telemetry: List[TrackedTelemetry] = []
         self._last_frame_ts: float = time.monotonic()
         self._fps_ema: float = 0.0
         self._obj_base_z_m: Dict[int, float] = {}
+        json_path: pathlib.Path = xml_path.parent.parent / "config" / "cases_plateau9.json"
+        self._tray_cases: Tuple[TrayCaseSpec, ...] = load_tray_cases(json_path)
         self._team_vision: VisualRecognitionBridge = VisualRecognitionBridge(
             VisualRecognitionConfig(repo_hint=cfg.vision_repo, enable_yolo=cfg.enable_yolo)
         )
-        if cfg.vision_mode == "team" and not self._team_vision.available:
-            raise RuntimeError("ESME-ADOPT-AI-HACKATHON/visual-recognition repo not found for --vision team")
+        if not self._team_vision.available:
+            raise RuntimeError("ESME-ADOPT-AI-HACKATHON/visual-recognition repo not found (expected tracking.py)")
+        name_map: Dict[str, int] = {}
+        for spec in self._tray_cases:
+            name_map[spec.name.lower()] = spec.case_id
+            name_map[spec.short_name.lower()] = spec.case_id
+        self._dds: G1DDdsBridge = G1DDdsBridge(
+            DdsBridgeConfig(enabled=cfg.dds_enabled, domain_id=cfg.dds_domain, iface=cfg.dds_iface),
+            name_to_case=name_map,
+        )
 
         with self._lock:
             mujoco.mj_resetDataKeyframe(self._model, self._data, 0)
@@ -213,9 +253,7 @@ class G1DLiveSensors:
         ctrl_state.grasp_stage = "idle"
         ctrl_state.grasp_q_plan = []
         ctrl_state.grasp_q_int = np.zeros(7, dtype=float)
-        ctrl_state.use_team_vision = (self._cfg.vision_mode != "hsv") and self._team_vision.available
         self._team_vision.reset_references()
-        self._last_hsv_telemetry = []
         with self._lock:
             mujoco.mj_resetDataKeyframe(self._model, self._data, 0)
             left_q, right_q, _ = ARM_PRESETS.get(ctrl_state.arm_preset, ARM_PRESETS[1])
@@ -328,18 +366,28 @@ class G1DLiveSensors:
         self._data.ctrl[self._act["torso_pos"]] = float(np.clip(ctrl_state.torso_yaw_rad, -2.5, 2.5))
 
         left_q, right_q, _ = ARM_PRESETS.get(ctrl_state.arm_preset, ARM_PRESETS[1])
-        for idx, suf in enumerate(ARM_SUFFIXES):
-            self._data.ctrl[self._act[f"left_{suf}_pos"]] = left_q[idx]
-            self._data.ctrl[self._act[f"right_{suf}_pos"]] = right_q[idx]
+        ext_cmd = self._dds.read_external_arm_cmd()
+        if ext_cmd is not None and not ctrl_state.grasp_active:
+            q_ext_l, q_ext_r, ext_w, ext_gl, ext_gr = ext_cmd
+            q_l_tgt: np.ndarray = (1.0 - ext_w) * np.asarray(left_q, dtype=float) + ext_w * q_ext_l
+            q_r_tgt: np.ndarray = (1.0 - ext_w) * np.asarray(right_q, dtype=float) + ext_w * q_ext_r
+        else:
+            q_l_tgt = np.asarray(left_q, dtype=float)
+            q_r_tgt = np.asarray(right_q, dtype=float)
+            ext_gl = None
+            ext_gr = None
 
-        grip: float = 0.005 if ctrl_state.gripper_close else 0.041
-        for act_name in (
-            "left_dex1_finger_1_pos",
-            "left_dex1_finger_2_pos",
-            "right_dex1_finger_1_pos",
-            "right_dex1_finger_2_pos",
-        ):
-            self._data.ctrl[self._act[act_name]] = grip
+        for idx, suf in enumerate(ARM_SUFFIXES):
+            self._data.ctrl[self._act[f"left_{suf}_pos"]] = float(q_l_tgt[idx])
+            self._data.ctrl[self._act[f"right_{suf}_pos"]] = float(q_r_tgt[idx])
+
+        default_grip: float = 0.005 if ctrl_state.gripper_close else 0.041
+        grip_l: float = default_grip if ext_gl is None else float(ext_gl)
+        grip_r: float = default_grip if ext_gr is None else float(ext_gr)
+        self._data.ctrl[self._act["left_dex1_finger_1_pos"]] = grip_l
+        self._data.ctrl[self._act["left_dex1_finger_2_pos"]] = grip_l
+        self._data.ctrl[self._act["right_dex1_finger_1_pos"]] = grip_r
+        self._data.ctrl[self._act["right_dex1_finger_2_pos"]] = grip_r
 
     def _step_grasp_tick_unlocked(self, ctrl_state: LiveControlState) -> None:
         if not ctrl_state.grasp_active or ctrl_state.grasp_plan_idx >= len(ctrl_state.grasp_q_plan):
@@ -384,6 +432,10 @@ class G1DLiveSensors:
                 ctrl_state.grasp_stage = "done"
 
     def step_and_capture(self, ctrl_state: LiveControlState) -> Tuple[np.ndarray, Dict[str, float]]:
+        ext_case: Optional[int] = self._dds.pop_grasp_case_id()
+        if ext_case is not None:
+            self.start_grasp_demo(ctrl_state, ext_case)
+
         with self._lock:
             if ctrl_state.grasp_active:
                 self._step_grasp_tick_unlocked(ctrl_state)
@@ -422,6 +474,24 @@ class G1DLiveSensors:
             cam_rot: np.ndarray = self._data.cam_xmat[self._cam_ids["torso_stereo_left"]].reshape(3, 3).copy()
             torso_pos: np.ndarray = self._data.xpos[self._torso_id].copy()
             torso_rot: np.ndarray = self._data.xmat[self._torso_id].reshape(3, 3).copy()
+            imu_quat: np.ndarray = self._data.xquat[self._torso_id].copy()
+
+            q_l: np.ndarray = np.array([self._data.qpos[self._jnt_qadr[f"left_{s}"]] for s in ARM_SUFFIXES], dtype=float)
+            dq_l: np.ndarray = np.array([self._data.qvel[self._jnt_dadr[f"left_{s}"]] for s in ARM_SUFFIXES], dtype=float)
+            tau_l: np.ndarray = np.array([self._data.actuator_force[self._act[f"left_{s}_pos"]] for s in ARM_SUFFIXES], dtype=float)
+            q_r: np.ndarray = np.array([self._data.qpos[self._jnt_qadr[f"right_{s}"]] for s in ARM_SUFFIXES], dtype=float)
+            dq_r: np.ndarray = np.array([self._data.qvel[self._jnt_dadr[f"right_{s}"]] for s in ARM_SUFFIXES], dtype=float)
+            tau_r: np.ndarray = np.array([self._data.actuator_force[self._act[f"right_{s}_pos"]] for s in ARM_SUFFIXES], dtype=float)
+            waist_yaw: float = float(self._data.qpos[self._jnt_qadr["torso_Joint"]])
+            waist_pitch: float = float(self._data.qpos[self._jnt_qadr["Yaw_Joint"]])
+            dex1_l: Tuple[float, float] = (
+                float(self._data.qpos[self._jnt_qadr["left_dex1_finger_joint_1"]]),
+                float(self._data.qpos[self._jnt_qadr["left_dex1_finger_joint_2"]]),
+            )
+            dex1_r: Tuple[float, float] = (
+                float(self._data.qpos[self._jnt_qadr["right_dex1_finger_joint_1"]]),
+                float(self._data.qpos[self._jnt_qadr["right_dex1_finger_joint_2"]]),
+            )
 
             lidar_origin: np.ndarray = agv_pos + agv_rot @ np.array([0.1871, -0.0161, 0.125], dtype=float)
             world_dirs: np.ndarray = (agv_rot @ self._local_ray_dirs.T).T.ravel()
@@ -443,8 +513,22 @@ class G1DLiveSensors:
             ray_geoms: np.ndarray = self._ray_geomid.copy()
             tray_h_cm: float = float((self._data.xpos[self._torso_id, 2] - 0.13) * 100.0)
             target_obj_z: float = float(self._data.xpos[self._inst_bodies[ctrl_state.grasp_case_id], 2])
-            grip_l_mm: float = float(self._data.qpos[self._jnt_qadr["left_dex1_finger_joint_1"]]) * 1000.0
-            grip_r_mm: float = float(self._data.qpos[self._jnt_qadr["right_dex1_finger_joint_1"]]) * 1000.0
+            grip_l_mm: float = dex1_l[0] * 1000.0
+            grip_r_mm: float = dex1_r[0] * 1000.0
+
+        self._dds.publish_state(
+            q_left=q_l,
+            dq_left=dq_l,
+            tau_left=tau_l,
+            q_right=q_r,
+            dq_right=dq_r,
+            tau_right=tau_r,
+            waist_yaw=waist_yaw,
+            waist_pitch=waist_pitch,
+            imu_quat=imu_quat,
+            dex1_l=dex1_l,
+            dex1_r=dex1_r,
+        )
 
         now_ts: float = time.monotonic()
         dt_tick: float = max(1e-3, now_ts - self._last_frame_ts)
@@ -463,7 +547,6 @@ class G1DLiveSensors:
             torso_pos,
             torso_rot,
             fy,
-            ctrl_state.use_team_vision,
         )
         if vision_world:
             self._last_vision_world.update(vision_world)
@@ -475,14 +558,36 @@ class G1DLiveSensors:
         wrist_r_hud, wrist_r_cm = self._annotate_wrist(rgb_wrist_r, depth_wrist_r, "Right Wrist Dex1")
         lidar_hud, min_lidar_m, min_lidar_deg, agv_min_m = self._render_lidar_heatmap(ray_dists, ray_geoms, depth_agv)
 
+        vis_tag: str = "Team YOLO+ORB" if self._team_vision.yolo_active else "Team tracking.py"
+        dds_stats: DdsSnapshotStats = self._dds.stats()
+        self._dds.publish_vision_payload(
+            {
+                "backend": vis_tag,
+                "yolo": self._team_vision.yolo_status,
+                "yolo_raw": [{"cls": c, "conf": round(s, 3)} for c, s in self._team_vision.raw_yolo],
+                "fps": round(self._fps_ema, 1),
+                "lidar_min_m": round(min_lidar_m, 3),
+                "lidar_min_deg": round(min_lidar_deg, 1),
+                "grasp_stage": ctrl_state.grasp_stage,
+                "objects": [
+                    {
+                        "id": t.case_id,
+                        "name": t.name,
+                        "src": t.src,
+                        "visible": t.visible,
+                        "angle_deg": None if t.angle_deg is None else round(t.angle_deg, 1),
+                        "torso_xyz_cm": None if t.torso_xyz_cm is None else [round(v, 1) for v in t.torso_xyz_cm],
+                    }
+                    for t in self._team_vision.telemetry
+                ],
+            }
+        )
+        dds_stats = self._dds.stats()
+
         phase_label: str = (
             f"GRASP #{ctrl_state.grasp_case_id} {ctrl_state.grasp_stage}"
             if ctrl_state.grasp_active
             else ARM_PRESETS[ctrl_state.arm_preset][2]
-        )
-        team_active: bool = ctrl_state.use_team_vision and self._team_vision.available
-        vis_tag: str = (
-            "Team YOLO+ORB" if (team_active and self._team_vision.yolo_active) else "Team tracking.py" if team_active else "HSV Mask"
         )
         overview_hud: np.ndarray = self._label_tile(rgb_overview, f"3D G1-D | {phase_label}")
         det_hud: np.ndarray = self._label_tile(det_rgb, f"Torso [{vis_tag}] | {detected_cnt}/9")
@@ -507,8 +612,10 @@ class G1DLiveSensors:
             "grip_l_mm": grip_l_mm,
             "grip_r_mm": grip_r_mm,
             "fps": self._fps_ema,
+            "dds_tx": float(dds_stats.tx_lowstate),
+            "dds_rx": float(dds_stats.rx_arm_cmd + dds_stats.rx_grasp_cmd),
         }
-        panel: np.ndarray = self._render_telemetry_panel(ctrl_state, metrics, vis_tag, team_active)
+        panel: np.ndarray = self._render_telemetry_panel(ctrl_state, metrics, vis_tag, dds_stats)
         grid: np.ndarray = np.hstack([cam_grid, panel])
         return grid, metrics
 
@@ -517,7 +624,7 @@ class G1DLiveSensors:
         ctrl_state: LiveControlState,
         metrics: Dict[str, float],
         vis_tag: str,
-        team_active: bool,
+        dds_stats: DdsSnapshotStats,
     ) -> np.ndarray:
         panel_h: int = self._cfg.tile_h * 2
         panel_w: int = self._cfg.panel_w
@@ -534,13 +641,22 @@ class G1DLiveSensors:
             cv2.LINE_AA,
         )
 
-        cv2.putText(bgr, f"Algo : {vis_tag}", (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (120, 240, 140), 1, cv2.LINE_AA)
-        yolo_txt: str = f"YOLO26: {self._team_vision.yolo_status}" if team_active else "YOLO26: HSV fallback"
-        if team_active and self._team_vision.yolo_active:
+        cv2.putText(bgr, f"Vision: {vis_tag} (ESME)", (8, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.37, (120, 240, 140), 1, cv2.LINE_AA)
+        yolo_txt: str = f"YOLO26: {self._team_vision.yolo_status}"
+        if self._team_vision.yolo_active:
             raw_y: List[Tuple[str, float]] = self._team_vision.raw_yolo
             raw_lbl: str = ", ".join(f"{c}:{s:.2f}" for c, s in raw_y[:2]) if raw_y else "0 classe COCO tray"
             yolo_txt = f"YOLO26 [{self._team_vision.yolo_status}]: {raw_lbl}"
-        cv2.putText(bgr, yolo_txt[:46], (8, 59), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (90, 220, 255), 1, cv2.LINE_AA)
+        cv2.putText(bgr, yolo_txt[:46], (8, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (90, 220, 255), 1, cv2.LINE_AA)
+
+        if dds_stats.connected:
+            ext_lbl: str = " [EXT arm_sdk]" if dds_stats.ext_arm_active else ""
+            dds_txt: str = f"CycloneDDS [{dds_stats.iface} D{dds_stats.domain_id}] TX:{dds_stats.tx_lowstate} RX:{dds_stats.rx_arm_cmd}{ext_lbl}"
+            dds_col: Tuple[int, int, int] = (110, 255, 160) if dds_stats.ext_arm_active else (140, 220, 255)
+        else:
+            dds_txt = f"CycloneDDS OFF ({dds_stats.last_error[:24]})"
+            dds_col = (120, 130, 245)
+        cv2.putText(bgr, dds_txt[:48], (8, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.34, dds_col, 1, cv2.LINE_AA)
 
         act_color: Tuple[int, int, int] = (80, 175, 255) if ctrl_state.grasp_active else (210, 210, 210)
         act_str: str = (
@@ -548,7 +664,7 @@ class G1DLiveSensors:
             if ctrl_state.grasp_active
             else f"ACTION : {ARM_PRESETS[ctrl_state.arm_preset][2]}"
         )
-        cv2.putText(bgr, act_str[:46], (8, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.38, act_color, 1, cv2.LINE_AA)
+        cv2.putText(bgr, act_str[:46], (8, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.36, act_color, 1, cv2.LINE_AA)
 
         gl_mm: float = metrics["grip_l_mm"]
         gr_mm: float = metrics["grip_r_mm"]
@@ -559,9 +675,9 @@ class G1DLiveSensors:
         cv2.putText(
             bgr,
             f"Dex1 {grip_lbl} ({gl_mm:4.1f}/{gr_mm:4.1f}mm) dZ:{dz_cm:+5.1f}cm",
-            (8, 100),
+            (8, 107),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.36,
+            0.355,
             (110, 235, 255) if grip_lbl == "HOLD" else (235, 235, 235),
             1,
             cv2.LINE_AA,
@@ -569,36 +685,34 @@ class G1DLiveSensors:
         wr_col: Tuple[int, int, int] = (70, 100, 255) if min(wl_cm, wr_cm) < 22.0 else (200, 220, 230)
         cv2.putText(
             bgr,
-            f"Poignet L/R: {wl_cm:5.1f} / {wr_cm:5.1f} cm",
-            (8, 117),
+            f"Poignet L/R: {wl_cm:5.1f} / {wr_cm:5.1f} cm | AGV:{metrics['agv_min_m']:.2f}m",
+            (8, 123),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.37,
+            0.35,
             wr_col,
             1,
             cv2.LINE_AA,
         )
         cv2.putText(
             bgr,
-            f"LiDAR Min: {metrics['min_lidar_m']:.2f}m ({metrics['min_lidar_deg']:+.0f}deg) | AGV:{metrics['agv_min_m']:.2f}m",
-            (8, 134),
+            f"LiDAR Min: {metrics['min_lidar_m']:.2f}m ({metrics['min_lidar_deg']:+.0f}deg)",
+            (8, 139),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.36,
+            0.35,
             (255, 200, 110),
             1,
             cv2.LINE_AA,
         )
-        cv2.line(bgr, (6, 144), (panel_w - 6, 144), (75, 65, 55), 1)
-        cv2.putText(bgr, "ID", (6, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
-        cv2.putText(bgr, "OBJET", (28, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
-        cv2.putText(bgr, "SRC", (112, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
-        cv2.putText(bgr, "ANG", (158, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
-        cv2.putText(bgr, "TORSE X,Y,Z (cm)", (198, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
+        cv2.line(bgr, (6, 147), (panel_w - 6, 147), (75, 65, 55), 1)
+        cv2.putText(bgr, "ID", (6, 162), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(bgr, "OBJET", (28, 162), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(bgr, "SRC", (112, 162), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(bgr, "ANG", (158, 162), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(bgr, "TORSE X,Y,Z (cm)", (198, 162), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (180, 195, 210), 1, cv2.LINE_AA)
 
-        rows_by_id: Dict[int, TrackedTelemetry] = {
-            t.case_id: t for t in (self._team_vision.telemetry if team_active else self._last_hsv_telemetry)
-        }
-        y0: int = 182
-        for idx, spec in enumerate(TARGET_SPECS):
+        rows_by_id: Dict[int, TrackedTelemetry] = {t.case_id: t for t in self._team_vision.telemetry}
+        y0: int = 184
+        for idx, spec in enumerate(self._tray_cases):
             row_y: int = y0 + idx * 31
             t: Optional[TrackedTelemetry] = rows_by_id.get(spec.case_id)
             is_tgt: bool = ctrl_state.grasp_active and ctrl_state.grasp_case_id == spec.case_id
@@ -619,22 +733,22 @@ class G1DLiveSensors:
                     xyz_s = "(occulte)"
                 if not t.visible:
                     col = (80, 95, 245)
-                elif t.src in ("ORB", "HSV"):
+                elif t.src == "ORB":
                     col = (95, 235, 130)
                 else:
                     col = (70, 225, 255)
             cv2.putText(bgr, f"{mark}{spec.case_id}", (6, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.36, col, 1, cv2.LINE_AA)
-            cv2.putText(bgr, spec.name[:10], (28, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.36, col, 1, cv2.LINE_AA)
+            cv2.putText(bgr, spec.short_name[:10], (28, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.36, col, 1, cv2.LINE_AA)
             cv2.putText(bgr, src_s, (112, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.35, col, 1, cv2.LINE_AA)
             cv2.putText(bgr, ang_s, (158, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.35, col, 1, cv2.LINE_AA)
             cv2.putText(bgr, xyz_s, (198, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.35, col, 1, cv2.LINE_AA)
 
         cv2.putText(
             bgr,
-            "[P/T/O]=Grasp [B]=Vision [M]=SGBM [V]=MP4",
+            "[P/T/O]=Grasp [M]=SGBM [V]=MP4 [G]=Dex1 [X]=Reset",
             (6, panel_h - 8),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.33,
+            0.31,
             (150, 165, 180),
             1,
             cv2.LINE_AA,
@@ -647,45 +761,46 @@ class G1DLiveSensors:
         cv2.putText(out, title, (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (240, 246, 255), 1, cv2.LINE_AA)
         return out
 
-    def _collect_hsv_detections(
+    def _seed_rects_from_plateau_json(
         self,
-        hsv: np.ndarray,
-        tray_valid: np.ndarray,
-        p_torso: np.ndarray,
-    ) -> List[Tuple[TargetMaskSpec, Tuple[int, int, int, int], np.ndarray]]:
-        found: List[Tuple[TargetMaskSpec, Tuple[int, int, int, int], np.ndarray]] = []
-        kernel: np.ndarray = np.ones((3, 3), dtype=np.uint8)
-        white_zone: np.ndarray = (
-            (tray_valid > 0)
-            & (p_torso[:, :, 2] < -0.025)
-            & (p_torso[:, :, 0] > 0.095)
-            & (p_torso[:, :, 0] < 0.320)
-            & (p_torso[:, :, 1] > -0.145)
-            & (p_torso[:, :, 1] < 0.145)
-        ).astype(np.uint8) * 255
-        for spec in TARGET_SPECS:
-            if spec.white_rule:
-                mask: np.ndarray = cv2.inRange(hsv, np.array([0, 0, 190]), np.array([179, 45, 255]))
-                mask = cv2.bitwise_and(mask, white_zone)
-            else:
-                mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
-                for lo, hi in spec.hsv_ranges:
-                    mask = cv2.bitwise_or(mask, cv2.inRange(hsv, np.array(lo), np.array(hi)))
-                mask = cv2.bitwise_and(mask, tray_valid)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if spec.white_rule:
-                contours = [c for c in contours if 8 <= cv2.contourArea(c) <= 800]
-            if not contours:
+        cam_pos: np.ndarray,
+        cam_rot: np.ndarray,
+        torso_pos: np.ndarray,
+        torso_rot: np.ndarray,
+        fy: float,
+    ) -> Dict[int, Tuple[Tuple[int, int, int, int], str]]:
+        cx: float = 0.5 * float(self._cfg.tile_w)
+        cy: float = 0.5 * float(self._cfg.tile_h)
+        w_img: int = self._cfg.tile_w
+        h_img: int = self._cfg.tile_h
+        seeds: Dict[int, Tuple[Tuple[int, int, int, int], str]] = {}
+        for spec in self._tray_cases:
+            xt, yt = spec.centre_torse_xy
+            r: float = max(0.028, spec.cyl_diam_m * 0.65)
+            zc: float = spec.plateau_z_m + 0.015 + 0.5 * spec.cyl_height_m
+            dz: float = 0.45 * spec.cyl_height_m
+            corners_t: np.ndarray = np.array(
+                [
+                    [xt + sx * r, yt + sy * r, zc + sz * dz]
+                    for sx in (-1.0, 1.0)
+                    for sy in (-1.0, 1.0)
+                    for sz in (-1.0, 1.0)
+                ],
+                dtype=float,
+            )
+            corners_w: np.ndarray = torso_pos + (torso_rot @ corners_t.T).T
+            corners_c: np.ndarray = (cam_rot.T @ (corners_w - cam_pos).T).T
+            if np.any(corners_c[:, 2] >= -0.05):
                 continue
-            best = max(contours, key=cv2.contourArea)
-            if cv2.contourArea(best) < 4:
-                continue
-            x, y, w, h = cv2.boundingRect(best)
-            obj_mask: np.ndarray = np.zeros_like(mask)
-            cv2.drawContours(obj_mask, [best], -1, 255, -1)
-            found.append((spec, (x, y, w, h), obj_mask))
-        return found
+            us: np.ndarray = cx + fy * (corners_c[:, 0] / -corners_c[:, 2])
+            vs: np.ndarray = cy - fy * (corners_c[:, 1] / -corners_c[:, 2])
+            x1: int = max(0, int(np.min(us)) - 4)
+            y1: int = max(0, int(np.min(vs)) - 4)
+            x2: int = min(w_img - 1, int(np.max(us)) + 4)
+            y2: int = min(h_img - 1, int(np.max(vs)) + 4)
+            if (x2 - x1) >= 8 and (y2 - y1) >= 8:
+                seeds[spec.case_id] = ((x1, y1, x2, y2), spec.short_name)
+        return seeds
 
     def _annotate_tray_rgb(
         self,
@@ -696,10 +811,8 @@ class G1DLiveSensors:
         torso_pos: np.ndarray,
         torso_rot: np.ndarray,
         fy: float,
-        use_team_vision: bool,
     ) -> Tuple[np.ndarray, int, Dict[int, np.ndarray]]:
         bgr: np.ndarray = cv2.cvtColor(rgb_left, cv2.COLOR_RGB2BGR)
-        hsv: np.ndarray = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         cx: float = 0.5 * float(self._cfg.tile_w)
         cy: float = 0.5 * float(self._cfg.tile_h)
         uu: np.ndarray
@@ -709,84 +822,16 @@ class G1DLiveSensors:
         p_world: np.ndarray = cam_pos + np.einsum("ij,hwj->hwi", cam_rot, p_cam)
         p_torso: np.ndarray = np.einsum("ji,hwj->hwi", torso_rot, p_world - torso_pos)
 
-        tray_valid: np.ndarray = (
-            (depth_m > 0.25)
-            & (depth_m < 0.72)
-            & (p_torso[:, :, 0] > 0.065)
-            & (p_torso[:, :, 0] < 0.440)
-            & (p_torso[:, :, 1] > -0.255)
-            & (p_torso[:, :, 1] < 0.205)
-            & (p_torso[:, :, 2] > -0.108)
-            & (p_torso[:, :, 2] < 0.220)
-        ).astype(np.uint8) * 255
-
-        if use_team_vision and self._team_vision.available:
-            if not self._team_vision.initialized:
-                seed_hits: List[Tuple[TargetMaskSpec, Tuple[int, int, int, int], np.ndarray]] = self._collect_hsv_detections(
-                    hsv, tray_valid, p_torso
-                )
-                if len(seed_hits) >= 7:
-                    seeds: Dict[int, Tuple[Tuple[int, int, int, int], str]] = {
-                        spec.case_id: ((x - 10, y - 10, x + w + 10, y + h + 10), spec.name)
-                        for spec, (x, y, w, h), _ in seed_hits
-                    }
-                    self._team_vision.register_from_seeds(bgr, seeds)
-            if self._team_vision.initialized:
-                vis_bgr, detected_cnt, vision_world = self._team_vision.track_and_annotate(
-                    bgr, depth_m, p_world, p_torso
-                )
-                return cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB), detected_cnt, vision_world
-
-        detected: int = 0
-        vision_world = {}
-        hsv_rows: List[TrackedTelemetry] = []
-        for spec, (x, y, w, h), obj_mask in self._collect_hsv_detections(hsv, tray_valid, p_torso):
-            pts_z: np.ndarray = p_torso[:, :, 2][obj_mask > 0]
-            torso_cm: Optional[Tuple[float, float, float]] = None
-            if pts_z.size > 0:
-                z_top: float = float(np.percentile(pts_z, 95))
-                top_cap: np.ndarray = (obj_mask > 0) & (p_torso[:, :, 2] >= z_top - 0.005)
-                if np.any(top_cap):
-                    pts_top: np.ndarray = p_world[top_cap]
-                    pts_t_top: np.ndarray = p_torso[top_cap]
-                    vision_world[spec.case_id] = np.array(
-                        [
-                            0.5 * (float(np.min(pts_top[:, 0])) + float(np.max(pts_top[:, 0]))),
-                            0.5 * (float(np.min(pts_top[:, 1])) + float(np.max(pts_top[:, 1]))),
-                            float(np.median(pts_top[:, 2])),
-                        ],
-                        dtype=float,
-                    )
-                    torso_cm = (
-                        float(np.median(pts_t_top[:, 0])) * 100.0,
-                        float(np.median(pts_t_top[:, 1])) * 100.0,
-                        float(np.median(pts_t_top[:, 2])) * 100.0,
-                    )
-                else:
-                    cy_i: int = min(self._cfg.tile_h - 1, y + h // 2)
-                    cx_i: int = min(self._cfg.tile_w - 1, x + w // 2)
-                    vision_world[spec.case_id] = p_world[cy_i, cx_i].copy()
-                    torso_cm = (
-                        float(p_torso[cy_i, cx_i, 0]) * 100.0,
-                        float(p_torso[cy_i, cx_i, 1]) * 100.0,
-                        float(p_torso[cy_i, cx_i, 2]) * 100.0,
-                    )
-            hsv_rows.append(
-                TrackedTelemetry(
-                    case_id=spec.case_id,
-                    name=spec.name,
-                    visible=True,
-                    src="HSV",
-                    angle_deg=None,
-                    yolo_cls=None,
-                    torso_xyz_cm=torso_cm,
-                )
+        if not self._team_vision.initialized:
+            seeds: Dict[int, Tuple[Tuple[int, int, int, int], str]] = self._seed_rects_from_plateau_json(
+                cam_pos, cam_rot, torso_pos, torso_rot, fy
             )
-            detected += 1
-            cv2.rectangle(bgr, (x, y), (x + w, y + h), (60, 255, 110), 1)
-            cv2.putText(bgr, f"{spec.case_id}:{spec.name}", (x, max(28, y - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.33, (255, 255, 255), 1, cv2.LINE_AA)
-        self._last_hsv_telemetry = hsv_rows
-        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), detected, vision_world
+            self._team_vision.register_from_seeds(bgr, seeds)
+
+        vis_bgr, detected_cnt, vision_world = self._team_vision.track_and_annotate(
+            bgr, depth_m, p_world, p_torso
+        )
+        return cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB), detected_cnt, vision_world
 
     def _render_stereo_proximity_heatmap(
         self,
@@ -908,6 +953,7 @@ class G1DLiveSensors:
         return out, min_lidar_m, min_az_deg, agv_min_m
 
     def close(self) -> None:
+        self._dds.close()
         with self._lock:
             self._renderer.close()
 
@@ -951,10 +997,11 @@ def run_demo_grasp_video(
         mosaic: np.ndarray = np.vstack([np.hstack([frames[0], frames[1]]), np.hstack([frames[2], frames[3]])])
         cv2.imwrite(str(seq_png_path), cv2.cvtColor(mosaic, cv2.COLOR_RGB2BGR))
         delta_cm: float = (max_z - z_start) * 100.0
-        vis_name: str = sim._team_vision.backend_label if state.use_team_vision else "HSV"
+        dds_st: DdsSnapshotStats = sim._dds.stats()
         print(
             f"GRASP_VIDEO_OK case={case_id} lift_delta_cm={delta_cm:+.1f} "
-            f"vision={vis_name} mp4={mp4_path} sequence_png={seq_png_path}"
+            f"vision={sim._team_vision.backend_label} dds_tx={dds_st.tx_lowstate} "
+            f"mp4={mp4_path} sequence_png={seq_png_path}"
         )
         return 0 if delta_cm >= 12.0 else 2
     finally:
@@ -970,12 +1017,11 @@ def run_snapshot(xml_path: pathlib.Path, out_path: pathlib.Path, cfg: LiveSensor
         sim.reset(state)
         grid, metrics = sim.step_and_capture(state)
         cv2.imwrite(str(out_path), cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
-        vis_name: str = sim._team_vision.backend_label if state.use_team_vision else "HSV"
+        dds_st: DdsSnapshotStats = sim._dds.stats()
         print(
-            f"LIVE_SENSORS_SNAPSHOT_OK vision={vis_name} detected={int(metrics['detected'])}/9 "
-            f"min_stereo={metrics['min_stereo_m']:.2f}m min_lidar={metrics['min_lidar_m']:.2f}m "
-            f"agv_min={metrics['agv_min_m']:.2f}m wristL={metrics['wrist_l_cm']:.1f}cm "
-            f"wristR={metrics['wrist_r_cm']:.1f}cm out={out_path}"
+            f"LIVE_SENSORS_SNAPSHOT_OK vision={sim._team_vision.backend_label} detected={int(metrics['detected'])}/9 "
+            f"dds={'ON' if dds_st.connected else 'OFF'} tx={dds_st.tx_lowstate} min_stereo={metrics['min_stereo_m']:.2f}m "
+            f"min_lidar={metrics['min_lidar_m']:.2f}m agv_min={metrics['agv_min_m']:.2f}m out={out_path}"
         )
         return 0
     finally:
@@ -988,7 +1034,7 @@ def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path, cfg: LiveSensor
     sim.reset(state)
 
     root: tk.Tk = tk.Tk()
-    root.title("T.A.R.S.-Med G1-D — Live Cameras + Heatmaps + Dex1 Prehension")
+    root.title("T.A.R.S.-Med G1-D — ESME visual-recognition + CycloneDDS + Dex1")
     root.configure(bg="#11161f")
 
     img_label: tk.Label = tk.Label(root, bg="#11161f")
@@ -1020,12 +1066,6 @@ def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path, cfg: LiveSensor
     def toggle_stereo() -> None:
         state.use_sgbm_stereo = not state.use_sgbm_stereo
 
-    def toggle_vision() -> None:
-        if sim._team_vision.available:
-            state.use_team_vision = not state.use_team_vision
-            if state.use_team_vision:
-                sim._team_vision.reset_references()
-
     def toggle_grip() -> None:
         state.gripper_close = not state.gripper_close
 
@@ -1050,7 +1090,6 @@ def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path, cfg: LiveSensor
         ("Mat - (F)", lambda: step_lift(-0.025)),
         ("Pince O/F (G)", toggle_grip),
         ("Stereo/Depth (M)", toggle_stereo),
-        ("Vision Team/HSV (B)", toggle_vision),
         ("Rec Video (V)", toggle_record),
     )
     row2_btns: Tuple[Tuple[str, object], ...] = (
@@ -1089,8 +1128,6 @@ def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path, cfg: LiveSensor
             toggle_grip()
         elif k == "m":
             toggle_stereo()
-        elif k == "b":
-            toggle_vision()
         elif k == "v":
             toggle_record()
         elif k == "p":
@@ -1137,10 +1174,11 @@ def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path, cfg: LiveSensor
             photo_ref[0] = photo
             img_label.configure(image=photo)
             mode_lbl: str = "Stereo SGBM" if state.use_sgbm_stereo else "Depth Map"
-            vis_lbl: str = "Team tracking.py" if (state.use_team_vision and sim._team_vision.available) else "HSV"
+            vis_lbl: str = "YOLO+ORB" if sim._team_vision.yolo_active else "tracking.py"
             rec_lbl: str = "REC" if state.recording else "LIVE"
             status_var.set(
-                f"[{rec_lbl} | {vis_lbl}] Det={int(metrics['detected'])}/9 | {mode_lbl}={metrics['min_stereo_m']:.2f}m | "
+                f"[{rec_lbl} | {vis_lbl} | DDS TX:{int(metrics['dds_tx'])} RX:{int(metrics['dds_rx'])}] "
+                f"Det={int(metrics['detected'])}/9 | {mode_lbl}={metrics['min_stereo_m']:.2f}m | "
                 f"LiDAR={metrics['min_lidar_m']:.2f}m ({metrics['min_lidar_deg']:+.0f}deg) | "
                 f"Wrist L/R={metrics['wrist_l_cm']:.1f}/{metrics['wrist_r_cm']:.1f}cm | Grasp={state.grasp_stage}"
             )
@@ -1174,15 +1212,16 @@ def main() -> int:
     mp4_path: pathlib.Path = pathlib.Path(_parse_arg("--mp4", str(base_dir / "g1_d_grasp_demo.mp4")))
     seq_png: pathlib.Path = base_dir / "g1_d_grasp_sequence.png"
     case_id: int = int(_parse_arg("--case", "7"))
-    vision_mode: str = _parse_arg("--vision", "auto")
     vision_repo: Optional[str] = _parse_arg("--vision-repo", "") or None
-    if vision_mode not in ("auto", "team", "hsv"):
-        raise ValueError(f"Unsupported --vision '{vision_mode}'; use auto, team, or hsv")
+    dds_iface: str = _parse_arg("--iface", "lo")
+    dds_domain: int = int(_parse_arg("--domain", "0"))
     enable_yolo: Optional[bool] = True if "--yolo" in sys.argv else False if "--no-yolo" in sys.argv else None
     cfg: LiveSensorConfig = LiveSensorConfig(
-        vision_mode=vision_mode,
         vision_repo=vision_repo,
         enable_yolo=enable_yolo,
+        dds_enabled="--no-dds" not in sys.argv,
+        dds_domain=dds_domain,
+        dds_iface=dds_iface,
     )
 
     if "--demo-grasp" in sys.argv:
