@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 import math
 import pathlib
+import signal
 import sys
 import threading
 import time
@@ -9,6 +10,11 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import mujoco
 import numpy as np
+
+if str(pathlib.Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from visual_recognition_adapter import VisualRecognitionBridge, VisualRecognitionConfig
 
 
 @dataclass(frozen=True)
@@ -23,6 +29,9 @@ class LiveSensorConfig:
     stereo_baseline_m: float = 0.055
     stereo_max_m: float = 1.6
     stereo_min_m: float = 0.22
+    vision_mode: str = "auto"
+    vision_repo: Optional[str] = None
+    enable_yolo: bool = False
 
 
 @dataclass
@@ -34,6 +43,7 @@ class LiveControlState:
     gripper_close: bool = False
     arm_preset: int = 1
     use_sgbm_stereo: bool = False
+    use_team_vision: bool = True
     last_drive_ts: float = 0.0
     recording: bool = False
     grasp_active: bool = False
@@ -183,6 +193,11 @@ class G1DLiveSensors:
         self._ray_geomid: np.ndarray = np.zeros(self._n_rays, dtype=np.int32)
         self._ray_dist: np.ndarray = np.zeros(self._n_rays, dtype=np.float64)
         self._last_vision_world: Dict[int, np.ndarray] = {}
+        self._team_vision: VisualRecognitionBridge = VisualRecognitionBridge(
+            VisualRecognitionConfig(repo_hint=cfg.vision_repo, enable_yolo=cfg.enable_yolo)
+        )
+        if cfg.vision_mode == "team" and not self._team_vision.available:
+            raise RuntimeError("ESME-ADOPT-AI-HACKATHON/visual-recognition repo not found for --vision team")
 
         with self._lock:
             mujoco.mj_resetDataKeyframe(self._model, self._data, 0)
@@ -193,6 +208,8 @@ class G1DLiveSensors:
         ctrl_state.grasp_stage = "idle"
         ctrl_state.grasp_q_plan = []
         ctrl_state.grasp_q_int = np.zeros(7, dtype=float)
+        ctrl_state.use_team_vision = (self._cfg.vision_mode != "hsv") and self._team_vision.available
+        self._team_vision.reset_references()
         with self._lock:
             mujoco.mj_resetDataKeyframe(self._model, self._data, 0)
             left_q, right_q, _ = ARM_PRESETS.get(ctrl_state.arm_preset, ARM_PRESETS[1])
@@ -423,7 +440,14 @@ class G1DLiveSensors:
         fy: float = 0.5 * float(self._cfg.tile_h) / math.tan(0.5 * math.radians(fovy_deg))
 
         det_rgb, detected_cnt, vision_world = self._annotate_tray_rgb(
-            rgb_torso_l, depth_torso, cam_pos, cam_rot, torso_pos, torso_rot, fy
+            rgb_torso_l,
+            depth_torso,
+            cam_pos,
+            cam_rot,
+            torso_pos,
+            torso_rot,
+            fy,
+            ctrl_state.use_team_vision,
         )
         if vision_world:
             self._last_vision_world.update(vision_world)
@@ -440,8 +464,13 @@ class G1DLiveSensors:
             if ctrl_state.grasp_active
             else ARM_PRESETS[ctrl_state.arm_preset][2]
         )
+        vis_tag: str = (
+            "Team tracking.py"
+            if (ctrl_state.use_team_vision and self._team_vision.available)
+            else "HSV Mask"
+        )
         overview_hud: np.ndarray = self._label_tile(rgb_overview, f"3D G1-D | {phase_label}")
-        det_hud: np.ndarray = self._label_tile(det_rgb, f"Torso Stereo Left | Detected {detected_cnt}/9")
+        det_hud: np.ndarray = self._label_tile(det_rgb, f"Torso [{vis_tag}] | {detected_cnt}/9")
 
         top_row: np.ndarray = np.hstack([overview_hud, det_hud, stereo_heat])
         bot_row: np.ndarray = np.hstack([wrist_l_hud, wrist_r_hud, lidar_hud])
@@ -466,6 +495,46 @@ class G1DLiveSensors:
         cv2.putText(out, title, (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (240, 246, 255), 1, cv2.LINE_AA)
         return out
 
+    def _collect_hsv_detections(
+        self,
+        hsv: np.ndarray,
+        tray_valid: np.ndarray,
+        p_torso: np.ndarray,
+    ) -> List[Tuple[TargetMaskSpec, Tuple[int, int, int, int], np.ndarray]]:
+        found: List[Tuple[TargetMaskSpec, Tuple[int, int, int, int], np.ndarray]] = []
+        kernel: np.ndarray = np.ones((3, 3), dtype=np.uint8)
+        white_zone: np.ndarray = (
+            (tray_valid > 0)
+            & (p_torso[:, :, 2] < -0.025)
+            & (p_torso[:, :, 0] > 0.095)
+            & (p_torso[:, :, 0] < 0.320)
+            & (p_torso[:, :, 1] > -0.145)
+            & (p_torso[:, :, 1] < 0.145)
+        ).astype(np.uint8) * 255
+        for spec in TARGET_SPECS:
+            if spec.white_rule:
+                mask: np.ndarray = cv2.inRange(hsv, np.array([0, 0, 190]), np.array([179, 45, 255]))
+                mask = cv2.bitwise_and(mask, white_zone)
+            else:
+                mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+                for lo, hi in spec.hsv_ranges:
+                    mask = cv2.bitwise_or(mask, cv2.inRange(hsv, np.array(lo), np.array(hi)))
+                mask = cv2.bitwise_and(mask, tray_valid)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if spec.white_rule:
+                contours = [c for c in contours if 8 <= cv2.contourArea(c) <= 800]
+            if not contours:
+                continue
+            best = max(contours, key=cv2.contourArea)
+            if cv2.contourArea(best) < 4:
+                continue
+            x, y, w, h = cv2.boundingRect(best)
+            obj_mask: np.ndarray = np.zeros_like(mask)
+            cv2.drawContours(obj_mask, [best], -1, 255, -1)
+            found.append((spec, (x, y, w, h), obj_mask))
+        return found
+
     def _annotate_tray_rgb(
         self,
         rgb_left: np.ndarray,
@@ -475,6 +544,7 @@ class G1DLiveSensors:
         torso_pos: np.ndarray,
         torso_rot: np.ndarray,
         fy: float,
+        use_team_vision: bool,
     ) -> Tuple[np.ndarray, int, Dict[int, np.ndarray]]:
         bgr: np.ndarray = cv2.cvtColor(rgb_left, cv2.COLOR_RGB2BGR)
         hsv: np.ndarray = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
@@ -498,27 +568,26 @@ class G1DLiveSensors:
             & (p_torso[:, :, 2] < 0.220)
         ).astype(np.uint8) * 255
 
+        if use_team_vision and self._team_vision.available:
+            if not self._team_vision.initialized:
+                seed_hits: List[Tuple[TargetMaskSpec, Tuple[int, int, int, int], np.ndarray]] = self._collect_hsv_detections(
+                    hsv, tray_valid, p_torso
+                )
+                if len(seed_hits) >= 7:
+                    seeds: Dict[int, Tuple[Tuple[int, int, int, int], str]] = {
+                        spec.case_id: ((x - 10, y - 10, x + w + 10, y + h + 10), spec.name)
+                        for spec, (x, y, w, h), _ in seed_hits
+                    }
+                    self._team_vision.register_from_seeds(bgr, seeds)
+            if self._team_vision.initialized:
+                vis_bgr, detected_cnt, vision_world = self._team_vision.track_and_annotate(
+                    bgr, depth_m, p_world, p_torso
+                )
+                return cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB), detected_cnt, vision_world
+
         detected: int = 0
-        vision_world: Dict[int, np.ndarray] = {}
-        kernel: np.ndarray = np.ones((3, 3), dtype=np.uint8)
-        for spec in TARGET_SPECS:
-            if spec.white_rule:
-                mask: np.ndarray = cv2.inRange(hsv, np.array([0, 0, 190]), np.array([179, 45, 255]))
-            else:
-                mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
-                for lo, hi in spec.hsv_ranges:
-                    mask = cv2.bitwise_or(mask, cv2.inRange(hsv, np.array(lo), np.array(hi)))
-            mask = cv2.bitwise_and(mask, tray_valid)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if not contours:
-                continue
-            best = max(contours, key=cv2.contourArea)
-            if cv2.contourArea(best) < 4:
-                continue
-            x, y, w, h = cv2.boundingRect(best)
-            obj_mask: np.ndarray = np.zeros_like(mask)
-            cv2.drawContours(obj_mask, [best], -1, 255, -1)
+        vision_world = {}
+        for spec, (x, y, w, h), obj_mask in self._collect_hsv_detections(hsv, tray_valid, p_torso):
             pts_z: np.ndarray = p_torso[:, :, 2][obj_mask > 0]
             if pts_z.size > 0:
                 z_top: float = float(np.percentile(pts_z, 95))
@@ -534,7 +603,10 @@ class G1DLiveSensors:
                         dtype=float,
                     )
                 else:
-                    vision_world[spec.case_id] = p_world[min(self._cfg.tile_h - 1, y + h // 2), min(self._cfg.tile_w - 1, x + w // 2)].copy()
+                    vision_world[spec.case_id] = p_world[
+                        min(self._cfg.tile_h - 1, y + h // 2),
+                        min(self._cfg.tile_w - 1, x + w // 2),
+                    ].copy()
             detected += 1
             cv2.rectangle(bgr, (x, y), (x + w, y + h), (60, 255, 110), 1)
             cv2.putText(bgr, f"{spec.case_id}:{spec.name}", (x, max(28, y - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.33, (255, 255, 255), 1, cv2.LINE_AA)
@@ -674,8 +746,8 @@ def run_demo_grasp_video(
     mp4_path: pathlib.Path,
     seq_png_path: pathlib.Path,
     case_id: int,
+    cfg: LiveSensorConfig,
 ) -> int:
-    cfg: LiveSensorConfig = LiveSensorConfig()
     sim: G1DLiveSensors = G1DLiveSensors(xml_path, cfg)
     state: LiveControlState = LiveControlState()
     writer: Optional[cv2.VideoWriter] = None
@@ -704,9 +776,10 @@ def run_demo_grasp_video(
         mosaic: np.ndarray = np.vstack([np.hstack([frames[0], frames[1]]), np.hstack([frames[2], frames[3]])])
         cv2.imwrite(str(seq_png_path), cv2.cvtColor(mosaic, cv2.COLOR_RGB2BGR))
         delta_cm: float = (max_z - z_start) * 100.0
+        vis_name: str = sim._team_vision.backend_label if state.use_team_vision else "HSV"
         print(
             f"GRASP_VIDEO_OK case={case_id} lift_delta_cm={delta_cm:+.1f} "
-            f"mp4={mp4_path} sequence_png={seq_png_path}"
+            f"vision={vis_name} mp4={mp4_path} sequence_png={seq_png_path}"
         )
         return 0 if delta_cm >= 12.0 else 2
     finally:
@@ -715,16 +788,16 @@ def run_demo_grasp_video(
         sim.close()
 
 
-def run_snapshot(xml_path: pathlib.Path, out_path: pathlib.Path) -> int:
-    cfg: LiveSensorConfig = LiveSensorConfig()
+def run_snapshot(xml_path: pathlib.Path, out_path: pathlib.Path, cfg: LiveSensorConfig) -> int:
     sim: G1DLiveSensors = G1DLiveSensors(xml_path, cfg)
     state: LiveControlState = LiveControlState()
     try:
         sim.reset(state)
         grid, metrics = sim.step_and_capture(state)
         cv2.imwrite(str(out_path), cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
+        vis_name: str = sim._team_vision.backend_label if state.use_team_vision else "HSV"
         print(
-            f"LIVE_SENSORS_SNAPSHOT_OK detected={int(metrics['detected'])}/9 "
+            f"LIVE_SENSORS_SNAPSHOT_OK vision={vis_name} detected={int(metrics['detected'])}/9 "
             f"min_stereo={metrics['min_stereo_m']:.2f}m min_lidar={metrics['min_lidar_m']:.2f}m "
             f"agv_min={metrics['agv_min_m']:.2f}m wristL={metrics['wrist_l_cm']:.1f}cm "
             f"wristR={metrics['wrist_r_cm']:.1f}cm out={out_path}"
@@ -734,8 +807,7 @@ def run_snapshot(xml_path: pathlib.Path, out_path: pathlib.Path) -> int:
         sim.close()
 
 
-def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path) -> int:
-    cfg: LiveSensorConfig = LiveSensorConfig()
+def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path, cfg: LiveSensorConfig) -> int:
     sim: G1DLiveSensors = G1DLiveSensors(xml_path, cfg)
     state: LiveControlState = LiveControlState()
     sim.reset(state)
@@ -773,6 +845,12 @@ def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path) -> int:
     def toggle_stereo() -> None:
         state.use_sgbm_stereo = not state.use_sgbm_stereo
 
+    def toggle_vision() -> None:
+        if sim._team_vision.available:
+            state.use_team_vision = not state.use_team_vision
+            if state.use_team_vision:
+                sim._team_vision.reset_references()
+
     def toggle_grip() -> None:
         state.gripper_close = not state.gripper_close
 
@@ -796,7 +874,8 @@ def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path) -> int:
         ("Mat + (R)", lambda: step_lift(0.025)),
         ("Mat - (F)", lambda: step_lift(-0.025)),
         ("Pince O/F (G)", toggle_grip),
-        ("Stereo SGBM/Depth (M)", toggle_stereo),
+        ("Stereo/Depth (M)", toggle_stereo),
+        ("Vision Team/HSV (B)", toggle_vision),
         ("Rec Video (V)", toggle_record),
     )
     row2_btns: Tuple[Tuple[str, object], ...] = (
@@ -810,10 +889,10 @@ def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path) -> int:
         ("Reset (X)", lambda: sim.reset(state)),
     )
     for text, cmd in row1_btns:
-        tk.Button(bar1, text=text, command=cmd, bg="#253042", fg="#f0f5fa", relief=tk.FLAT, padx=6, pady=3).pack(side=tk.LEFT, padx=2)
+        tk.Button(bar1, text=text, command=cmd, bg="#253042", fg="#f0f5fa", relief=tk.FLAT, padx=5, pady=3).pack(side=tk.LEFT, padx=2)
     for text, cmd in row2_btns:
         bg_col: str = "#1f4f3c" if text.startswith("Saisir") else "#253042"
-        tk.Button(bar2, text=text, command=cmd, bg=bg_col, fg="#f0f5fa", relief=tk.FLAT, padx=6, pady=3).pack(side=tk.LEFT, padx=2)
+        tk.Button(bar2, text=text, command=cmd, bg=bg_col, fg="#f0f5fa", relief=tk.FLAT, padx=5, pady=3).pack(side=tk.LEFT, padx=2)
 
     def on_key(event: tk.Event) -> None:
         k: str = event.keysym.lower()
@@ -835,6 +914,8 @@ def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path) -> int:
             toggle_grip()
         elif k == "m":
             toggle_stereo()
+        elif k == "b":
+            toggle_vision()
         elif k == "v":
             toggle_record()
         elif k == "p":
@@ -858,30 +939,45 @@ def run_live_gui(xml_path: pathlib.Path, mp4_path: pathlib.Path) -> int:
 
     root.bind("<KeyPress>", on_key)
     photo_ref: List[Optional[tk.PhotoImage]] = [None]
+    stop_flag: List[bool] = [False]
+    prev_sigint = signal.getsignal(signal.SIGINT)
+
+    def handle_sigint(_signum: int, _frame: object) -> None:
+        stop_flag[0] = True
+
+    signal.signal(signal.SIGINT, handle_sigint)
 
     def tick() -> None:
-        if state.last_drive_ts > 0.0 and (time.monotonic() - state.last_drive_ts) > 0.35:
-            state.v_lin = 0.0
-            state.v_ang = 0.0
-        grid, metrics = sim.step_and_capture(state)
-        if state.recording and writer_ref[0] is not None:
-            writer_ref[0].write(cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
-        photo = tk.PhotoImage(data=_rgb_to_ppm(grid), format="PPM")
-        photo_ref[0] = photo
-        img_label.configure(image=photo)
-        mode_lbl: str = "Stereo SGBM" if state.use_sgbm_stereo else "Depth Map"
-        rec_lbl: str = "REC" if state.recording else "LIVE"
-        status_var.set(
-            f"[{rec_lbl}] Detected={int(metrics['detected'])}/9 | {mode_lbl} Min={metrics['min_stereo_m']:.2f}m | "
-            f"LiDAR Min={metrics['min_lidar_m']:.2f}m ({metrics['min_lidar_deg']:+.0f}deg) | "
-            f"Wrist L/R={metrics['wrist_l_cm']:.1f}/{metrics['wrist_r_cm']:.1f}cm | Grasp={state.grasp_stage}"
-        )
-        root.after(20, tick)
+        if stop_flag[0]:
+            root.destroy()
+            return
+        try:
+            if state.last_drive_ts > 0.0 and (time.monotonic() - state.last_drive_ts) > 0.35:
+                state.v_lin = 0.0
+                state.v_ang = 0.0
+            grid, metrics = sim.step_and_capture(state)
+            if state.recording and writer_ref[0] is not None:
+                writer_ref[0].write(cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
+            photo = tk.PhotoImage(data=_rgb_to_ppm(grid), format="PPM")
+            photo_ref[0] = photo
+            img_label.configure(image=photo)
+            mode_lbl: str = "Stereo SGBM" if state.use_sgbm_stereo else "Depth Map"
+            vis_lbl: str = "Team tracking.py" if (state.use_team_vision and sim._team_vision.available) else "HSV"
+            rec_lbl: str = "REC" if state.recording else "LIVE"
+            status_var.set(
+                f"[{rec_lbl} | {vis_lbl}] Det={int(metrics['detected'])}/9 | {mode_lbl}={metrics['min_stereo_m']:.2f}m | "
+                f"LiDAR={metrics['min_lidar_m']:.2f}m ({metrics['min_lidar_deg']:+.0f}deg) | "
+                f"Wrist L/R={metrics['wrist_l_cm']:.1f}/{metrics['wrist_r_cm']:.1f}cm | Grasp={state.grasp_stage}"
+            )
+            root.after(20, tick)
+        except KeyboardInterrupt:
+            root.destroy()
 
     root.after(10, tick)
     try:
         root.mainloop()
     finally:
+        signal.signal(signal.SIGINT, prev_sigint)
         if writer_ref[0] is not None:
             writer_ref[0].release()
         sim.close()
@@ -903,12 +999,21 @@ def main() -> int:
     mp4_path: pathlib.Path = pathlib.Path(_parse_arg("--mp4", str(base_dir / "g1_d_grasp_demo.mp4")))
     seq_png: pathlib.Path = base_dir / "g1_d_grasp_sequence.png"
     case_id: int = int(_parse_arg("--case", "7"))
+    vision_mode: str = _parse_arg("--vision", "auto")
+    vision_repo: Optional[str] = _parse_arg("--vision-repo", "") or None
+    if vision_mode not in ("auto", "team", "hsv"):
+        raise ValueError(f"Unsupported --vision '{vision_mode}'; use auto, team, or hsv")
+    cfg: LiveSensorConfig = LiveSensorConfig(
+        vision_mode=vision_mode,
+        vision_repo=vision_repo,
+        enable_yolo="--yolo" in sys.argv,
+    )
 
     if "--demo-grasp" in sys.argv:
-        return run_demo_grasp_video(xml_path, mp4_path, seq_png, case_id)
+        return run_demo_grasp_video(xml_path, mp4_path, seq_png, case_id, cfg)
     if "--snapshot" in sys.argv:
-        return run_snapshot(xml_path, snap_path)
-    return run_live_gui(xml_path, mp4_path)
+        return run_snapshot(xml_path, snap_path, cfg)
+    return run_live_gui(xml_path, mp4_path, cfg)
 
 
 if __name__ == "__main__":

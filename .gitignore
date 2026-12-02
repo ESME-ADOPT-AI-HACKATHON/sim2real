@@ -14,3 +14,4 @@ simulink/**/*.slxc
 simulink/**/*.mexa64
 *.autosave
 .DS_Store
+MUJOCO_LOG.TXT
