@@ -16,6 +16,7 @@ if str(pathlib.Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from dds_bridge import DdsBridgeConfig, DdsSnapshotStats, G1DDdsBridge, RealRobotFeedback
+from ik_grasp_planner import GripperTargets, compute_case_gripper_targets, solve_anti_twist_ik
 from teleimager_bridge import TeleimagerBridge, TeleimagerConfig, TeleimagerFrameSet
 from visual_recognition_adapter import TrackedTelemetry, VisualRecognitionBridge, VisualRecognitionConfig
 from voice_bridge import VoiceBridge, VoiceCommand, VoiceConfig, VoiceSnapshot
@@ -193,6 +194,9 @@ class TrayCaseSpec:
     name: str
     short_name: str
     centre_torse_xy: Tuple[float, float]
+    size_xy_m: Tuple[float, float]
+    angle_mors_deg: float
+    ouverture_max_m: float
     cyl_diam_m: float
     cyl_height_m: float
     plateau_z_m: float
@@ -220,6 +224,7 @@ def load_tray_cases(json_path: pathlib.Path) -> Tuple[TrayCaseSpec, ...]:
         cid: int = int(key)
         entry: Dict[str, Any] = raw["cases"][key]
         xt, yt = entry["centre_torse"]
+        sx, sy = entry["taille"]
         diam, h_cyl = entry["cylindre"]
         specs.append(
             TrayCaseSpec(
@@ -227,6 +232,9 @@ def load_tray_cases(json_path: pathlib.Path) -> Tuple[TrayCaseSpec, ...]:
                 name=str(entry["nom"]),
                 short_name=SHORT_CASE_NAMES.get(cid, str(entry["nom"])[:10]),
                 centre_torse_xy=(float(xt), float(yt)),
+                size_xy_m=(float(sx), float(sy)),
+                angle_mors_deg=float(entry.get("angle_mors", 0.0)),
+                ouverture_max_m=float(entry.get("ouverture_max", 0.08194)),
                 cyl_diam_m=float(diam),
                 cyl_height_m=float(h_cyl),
                 plateau_z_m=plateau_z,
@@ -440,36 +448,46 @@ class G1DLiveSensors:
         target_world: np.ndarray,
         fwd_des: np.ndarray,
         q_seed: np.ndarray,
+        angle_mors_deg: float = 0.0,
+        single_seed: bool = False,
     ) -> np.ndarray:
         q_idx, d_idx, _, lo, hi = self._side_indices(side)
         site_id: int = self._site_ids[side]
-        dk: mujoco.MjData = mujoco.MjData(self._model)
-        dk.qpos[:] = self._data.qpos[:]
-        for i, qi in enumerate(q_idx):
-            dk.qpos[qi] = float(np.clip(q_seed[i], lo[i], hi[i]))
-        jacp: np.ndarray = np.zeros((3, self._model.nv), dtype=float)
-        jacr: np.ndarray = np.zeros((3, self._model.nv), dtype=float)
-        fwd_unit: np.ndarray = np.asarray(fwd_des, dtype=float)
-        fwd_unit = fwd_unit / max(float(np.linalg.norm(fwd_unit)), 1e-6)
-        for _ in range(240):
-            mujoco.mj_forward(self._model, dk)
-            ep: np.ndarray = target_world - dk.site_xpos[site_id]
-            rot: np.ndarray = dk.site_xmat[site_id].reshape(3, 3)
-            er: np.ndarray = np.cross(rot[:, 0], fwd_unit)
-            if float(np.linalg.norm(ep)) < 0.0015 and float(np.linalg.norm(er)) < 0.03:
-                break
-            err: np.ndarray = np.concatenate([ep * 6.0, er * 1.2])
-            mujoco.mj_jacSite(self._model, dk, jacp, jacr, site_id)
-            jac: np.ndarray = np.vstack([jacp[:, d_idx] * 6.0, jacr[:, d_idx] * 1.2])
-            dq: np.ndarray = jac.T @ np.linalg.solve(jac @ jac.T + 0.015 * np.eye(6), err)
-            for i, qi in enumerate(q_idx):
-                dk.qpos[qi] = float(np.clip(dk.qpos[qi] + 0.45 * dq[i], lo[i], hi[i]))
-        mujoco.mj_forward(self._model, dk)
-        return np.array([dk.qpos[qi] for qi in q_idx], dtype=float)
+        left_hover, right_hover, _ = ARM_PRESETS[1]
+        q_posture: np.ndarray = np.array(right_hover if side == "right" else left_hover, dtype=float)
+        return solve_anti_twist_ik(
+            model=self._model,
+            base_data=self._data,
+            site_id=site_id,
+            side=side,
+            q_idx=q_idx,
+            d_idx=d_idx,
+            lo=lo,
+            hi=hi,
+            target_world=target_world,
+            fwd_des=fwd_des,
+            q_seed=q_seed,
+            q_posture=q_posture,
+            angle_mors_deg=angle_mors_deg,
+            single_seed=single_seed,
+        )
 
     def start_grasp_demo(self, ctrl_state: LiveControlState, case_id: int = 7) -> None:
-        side: str = "left" if case_id in (3, 4, 6, 8, 9) else "right"
+        spec_map: Dict[int, TrayCaseSpec] = {s.case_id: s for s in self._tray_cases}
+        case_spec: Optional[TrayCaseSpec] = spec_map.get(case_id)
+        side: str = case_spec.side if case_spec is not None else ("left" if case_id in (3, 4, 6, 8, 9) else "right")
         sign_y: float = 1.0 if side == "right" else -1.0
+        angle_mors_deg: float = case_spec.angle_mors_deg if case_spec is not None else 0.0
+        if case_spec is not None:
+            grip_targets: GripperTargets = compute_case_gripper_targets(
+                case_size_xy_m=case_spec.size_xy_m,
+                angle_mors_deg=case_spec.angle_mors_deg,
+                case_max_opening_m=case_spec.ouverture_max_m,
+                object_diam_m=case_spec.cyl_diam_m,
+            )
+        else:
+            grip_targets = GripperTargets(0.082, 0.010, 0.041, 0.005, "pince")
+
         with self._lock:
             bid: int = self._inst_bodies[case_id]
             gt_obj: np.ndarray = self._data.xpos[bid].copy()
@@ -484,27 +502,55 @@ class G1DLiveSensors:
                 [-0.48, -0.27 * sign_y, 0.37 * sign_y, -0.02, 0.16 * sign_y, 1.55, 0.23 * sign_y],
                 dtype=float,
             )
-            q_clear: np.ndarray = np.array([-0.55, -0.45 * sign_y, 0.20 * sign_y, 0.20, 0.0, 1.20, 0.0], dtype=float)
+            q_clear: np.ndarray = np.array([-0.40, -0.48 * sign_y, 0.15 * sign_y, -0.55, 0.0, 1.00, 0.0], dtype=float)
             fwd_down: np.ndarray = np.array([0.25, 0.10 * sign_y, -0.96], dtype=float)
             dz_above: float = max(0.115, 0.942 - float(p0[2]))
-            q_above: np.ndarray = self._solve_ik_unlocked(side, p0 + np.array([0.0, 0.0, dz_above]), fwd_down, seed)
-            q_grasp: np.ndarray = self._solve_ik_unlocked(side, p0 + np.array([0.0, 0.0, 0.015]), fwd_down, q_above)
-            q_lift: np.ndarray = self._solve_ik_unlocked(side, p0 + np.array([0.05, -0.04 * sign_y, 0.220]), np.array([0.65, 0.15 * sign_y, -0.74]), q_grasp)
+            q_above: np.ndarray = self._solve_ik_unlocked(
+                side,
+                p0 + np.array([0.0, 0.0, dz_above]),
+                fwd_down,
+                seed,
+                angle_mors_deg=angle_mors_deg,
+            )
+            q_grasp: np.ndarray = self._solve_ik_unlocked(
+                side,
+                p0 + np.array([0.0, 0.0, 0.015]),
+                fwd_down,
+                q_above,
+                angle_mors_deg=angle_mors_deg,
+                single_seed=True,
+            )
+            q_lift: np.ndarray = self._solve_ik_unlocked(
+                side,
+                p0 + np.array([0.05, -0.04 * sign_y, 0.220]),
+                np.array([0.65, 0.15 * sign_y, -0.74]),
+                q_grasp,
+                angle_mors_deg=angle_mors_deg,
+                single_seed=True,
+            )
             left_hover, right_hover, _ = ARM_PRESETS[1]
             q_return: np.ndarray = np.array(right_hover if side == "right" else left_hover, dtype=float)
 
+        print(
+            f"[GRASP] case={case_id} side={side} pre_open={grip_targets.pre_open_m*1e3:.1f}mm "
+            f"(q={grip_targets.q_pre_open:.4f}, lim={grip_targets.limit_reason}) "
+            f"close={grip_targets.close_open_m*1e3:.1f}mm (q={grip_targets.q_close:.4f})",
+            flush=True,
+        )
+        q_pre: float = grip_targets.q_pre_open
+        q_cls: float = grip_targets.q_close
         ctrl_state.grasp_side = side
         ctrl_state.grasp_case_id = case_id
         ctrl_state.grasp_q_plan = [
-            ("1:Clear", q_clear, 0.041, 22),
-            ("2:Above", q_above, 0.041, 36),
-            ("3:Descend", q_grasp, 0.041, 48),
-            ("4:Close Dex1", q_grasp, 0.000, 30),
-            ("5:Lift +20cm", q_lift, 0.000, 48),
-            ("6:Hold Show", q_lift, 0.000, 30),
-            ("7:Lower Back", q_grasp, 0.000, 36),
-            ("8:Release", q_grasp, 0.041, 18),
-            ("9:Retract", q_above, 0.041, 26),
+            ("1:Clear", q_clear, q_pre, 22),
+            ("2:Above", q_above, q_pre, 36),
+            ("3:Descend", q_grasp, q_pre, 48),
+            ("4:Close Dex1", q_grasp, q_cls, 30),
+            ("5:Lift +20cm", q_lift, q_cls, 48),
+            ("6:Hold Show", q_lift, q_cls, 30),
+            ("7:Lower Back", q_grasp, q_cls, 36),
+            ("8:Release", q_grasp, q_pre, 18),
+            ("9:Retract", q_above, q_pre, 26),
             ("10:Hover", q_return, 0.041, 24),
         ]
         ctrl_state.grasp_plan_idx = 0
@@ -1480,6 +1526,8 @@ def run_demo_grasp_video(
                 time.sleep(0.025)
 
         grid0, m0 = sim.step_and_capture(state)
+        for _ in range(15):
+            grid0, m0 = sim.step_and_capture(state)
         z_start: float = m0["obj_z_m"]
         real_lidar_seen: bool = bool(m0.get("using_real_lidar", 0.0))
         real_wl_seen: bool = bool(m0.get("using_real_wl", 0.0))

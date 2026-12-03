@@ -1,0 +1,145 @@
+================================================================================
+GUIDE DE TEST SUR ROBOT REEL UNITREE G1-D (BRANCHE EN RJ45)
+Workspace : /home/limace/tars_med_ws/tars_med_g1d_sim2real
+================================================================================
+
+OBJECTIF
+--------
+Ce guide detaille pas a pas la procedure pour connecter le PC portable au
+Unitree G1-D via cable Ethernet RJ45, verifier les capteurs et les topics DDS
+en lecture seule (SANS danger), puis activer le cockpit sim2real et tester un
+premier mouvement controle.
+
+ADRESSES RESEAU & PORTS DE REFERENCE
+------------------------------------
+- PC portable (interface Ethernet RJ45) : enp2s0 -> 192.168.123.99 / 24
+- Robot G1-D (carte MCU / DDS / Audio)    : 192.168.123.161
+- Robot G1-D (Jetson Orin / TeleImager) : 192.168.123.164
+- Ports TeleImager ZMQ                  : 60000 (RPC), 55555-55557 (flux video)
+- Multicast Audio / TTS G1-D            : 239.168.123.161 : 5555
+- Domaine CycloneDDS                    : 0
+
+--------------------------------------------------------------------------------
+ETAPE 1 : SECURITE PHYSIQUE AVANT BRANCHEMENT
+--------------------------------------------------------------------------------
+1. Verifier que le robot est suspendu/securise sur son portique ou solidement
+   stabilise, avec le bouton d'arret d'urgence (E-STOP) physique a portee de main.
+2. Verifier qu'aucun obstacle n'est dans la zone de debattement des bras et que
+   le plateau 9 cases + les sangles du harnais sont correctement fixes.
+3. Brancher le cable RJ45 entre le port Ethernet du PC (enp2s0) et le port
+   Ethernet du G1-D (ou son switch embarque).
+
+--------------------------------------------------------------------------------
+ETAPE 2 : CONFIGURATION RESEAU DU PC (enp2s0)
+--------------------------------------------------------------------------------
+1. Verifier que l'interface enp2s0 detecte le lien physique :
+   ip link show enp2s0
+
+2. Configurer l'IP statique 192.168.123.99/24 sur enp2s0 (sans passerelle pour
+   ne pas couper le Wi-Fi) :
+   sudo nmcli con add type ethernet ifname enp2s0 con-name g1d-rj45 ipv4.method manual ipv4.addresses 192.168.123.99/24 ipv4.never-default yes
+   sudo nmcli con up g1d-rj45
+
+   (Si la connexion g1d-rj45 existe deja : sudo nmcli con up g1d-rj45)
+
+3. Tester le ping vers la MCU et l'Orin :
+   ping -c 3 192.168.123.161
+   ping -c 3 192.168.123.164
+
+   Critere de reussite : 0% packet loss sur les deux adresses.
+
+--------------------------------------------------------------------------------
+ETAPE 3 : VERIFICATION LECTURE SEULE (AUCUNE COMMANDE ENVOYEE AU ROBOT)
+--------------------------------------------------------------------------------
+Se placer dans le dossier du projet :
+   cd /home/limace/tars_med_ws/tars_med_g1d_sim2real
+
+1. Verifier les topics CycloneDDS publies par le robot :
+   .venv/bin/cyclonedds ls --interface enp2s0
+
+   Topics attendus :
+   - rt/lowstate       (etat corps / jambes / bras)
+   - rt/arm/state      (ou rt/lowstate selon firmware G1-D)
+   - rt/dex1/state     (etat pinces gauche/droite)
+
+2. Lancer la sonde bras en mode lecture seule :
+   .venv/bin/python mujoco/test_g1_d_arms.py --mode probe --iface enp2s0
+
+   Critere de reussite :
+   - Les angles articulaires reels (shoulder_pitch..wrist_yaw) s'affichent et
+     changent legerement si on bouge un bras a la main (mode amorti).
+
+3. Verifier le serveur camera TeleImager sur l'Orin (192.168.123.164) :
+   nc -zv 192.168.123.164 60000
+   nc -zv 192.168.123.164 55555
+
+   Si le port 60000 ne repond pas, se connecter en SSH sur l'Orin et demarrer
+   teleimager-server (voir documentation Unitree G1-D TeleImager).
+
+--------------------------------------------------------------------------------
+ETAPE 4 : LANCER LE COCKPIT EN MODE MIROIR SECURISE (--mirror-real)
+--------------------------------------------------------------------------------
+En mode --mirror-real SANS appui sur [K], le PC est 100% passif :
+- Le jumeau MuJoCo copie les vrais angles du robot en temps reel.
+- Les cameras reelles (Tete/Torse + Poignets Dex1) remontent via TeleImager.
+- ZERO commande moteur n'est publiee vers le robot tant que [K] n'est pas presse.
+
+Commande de lancement (sans voix) :
+   env -u WAYLAND_DISPLAY .venv/bin/python mujoco/test_g1_d_live_sensors.py \
+       --mirror-real --iface enp2s0 --teleimager-host 192.168.123.164 --yolo
+
+Commande de lancement (avec reco vocale Vosk + retour TTS/LED sur le G1-D) :
+   env -u WAYLAND_DISPLAY .venv/bin/python mujoco/test_g1_d_live_sensors.py \
+       --mirror-real --iface enp2s0 --teleimager-host 192.168.123.164 \
+       --yolo --voice --voice-tts
+
+A VERIFIER DANS L'INTERFACE AVANT D'ARMER :
+- Bandeau droite : "CycloneDDS [enp2s0 D0] TX:... RX:..." -> RX augmente !
+- Vue Torso : flux camera reel visible + detections YOLO/ORB sur le plateau.
+- Vues Left/Right Wrist : flux poignets reels visibles.
+- Jumeau MuJoCo 3D : les bras suivent fidelement la position reelle du G1-D.
+- Bandeau mode : "SAFE MIRROR (K=Arm)" -> le robot est desarme.
+
+--------------------------------------------------------------------------------
+ETAPE 5 : PREMIER TEST ACTIF CONTROLE (ARMEMENT VIA [K])
+--------------------------------------------------------------------------------
+ATTENTION : S'assurer que la zone autour du plateau est degagee avant d'armer.
+
+1. Appuyer sur la touche [K] dans la fenetre du cockpit.
+   -> Le statut passe de "SAFE MIRROR" a "ARMED (REAL TX)".
+   -> Le robot recoit maintenant la consigne courante (qui correspond d'abord
+      a sa posture courante de survol "Hover Tray", donc pas de saut brutal).
+
+2. Tester une ouverture/fermeture douce de la pince Dex1 :
+   -> Appuyer sur [G] pour fermer/ouvrir doucement les mors Dex1.
+   -> Verifier sur les cameras poignets et la telemetrie que les mors repondent.
+
+3. Tester la sequence de prise anti-twist avec contrainte sangles sur UNE case
+   facile (ex: case 7 "pince" ou case 2 "gaz") :
+   -> Appuyer sur [P] (case 7) ou [T] (case 2).
+   -> Verifier dans le terminal la ligne [GRASP] :
+      - pre_open calcule selon la largeur de la case (ex: 65.0mm pour case 7)
+      - close calcule selon le diametre de l'objet (ex: 53.0mm)
+   -> Observer le trajet :
+      1:Clear -> 2:Above -> 3:Descend -> 4:Close Dex1 -> 5:Lift +20cm ->
+      6:Hold Show -> 7:Lower Back -> 8:Release -> 9:Retract -> 10:Hover.
+
+--------------------------------------------------------------------------------
+ETAPE 6 : ARRET D'URGENCE / DESARMEMENT IMMEDIAT
+--------------------------------------------------------------------------------
+A tout moment en cas de comportement anormal :
+1. Appuyer sur [K] : desarme immediatement la publication DDS (retour SAFE MIRROR).
+2. Ou dire "stop urgence" (si --voice actif) : coupe l'action en cours et desarme.
+3. Ou Ctrl+C dans le terminal / E-STOP physique sur le robot.
+
+--------------------------------------------------------------------------------
+CHECKLIST DE VALIDATION FINALE SUR ROBOT REEL
+--------------------------------------------------------------------------------
+[ ] Ping 192.168.123.161 et 192.168.123.164 OK (0% perte)
+[ ] cyclonedds ls --interface enp2s0 voit rt/lowstate
+[ ] --mirror-real affiche RX > 0 et flux TeleImager sans freeze
+[ ] Jumeau MuJoCo aligne avec les vrais bras du robot
+[ ] Armement [K] sans a-coup brutal
+[ ] Pince [G] repond correctement
+[ ] Sequence [P] (case 7) evite les sangles orange et saisit l'objet proprement
+================================================================================

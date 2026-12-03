@@ -158,6 +158,70 @@ def build_tray_body(offset: Tuple[float, float, float], specs: List[InstrumentSp
     return plateau
 
 
+def _strap_prism_vertices(
+    pt_a: np.ndarray,
+    pt_b: np.ndarray,
+    pt_c: np.ndarray,
+    thickness: float = 0.004,
+) -> List[np.ndarray]:
+    normal: np.ndarray = np.cross(pt_b - pt_a, pt_c - pt_a)
+    normal = (normal / max(float(np.linalg.norm(normal)), 1e-9)) * (0.5 * thickness)
+    return [p + normal for p in (pt_a, pt_b, pt_c)] + [p - normal for p in (pt_a, pt_b, pt_c)]
+
+
+def add_harness_straps(
+    root: ET.Element,
+    torso_body: ET.Element,
+    contact_el: ET.Element,
+    offset: Tuple[float, float, float],
+    specs: List[InstrumentSpec],
+) -> None:
+    asset_el: Optional[ET.Element] = root.find("asset")
+    if asset_el is None:
+        asset_el = ET.SubElement(root, "asset")
+
+    min_x: float = min(s.centre_plateau_xy[0] - s.size_xy[0] * 0.5 for s in specs)
+    max_x: float = max(s.centre_plateau_xy[0] + s.size_xy[0] * 0.5 for s in specs)
+    min_y: float = min(s.centre_plateau_xy[1] - s.size_xy[1] * 0.5 for s in specs)
+    max_y: float = max(s.centre_plateau_xy[1] + s.size_xy[1] * 0.5 for s in specs)
+
+    x_front: float = offset[0] + 0.030
+    x_back: float = offset[0] + min_x - 0.006
+    z_top: float = offset[2] + 0.022
+
+    for label, arm_side, sign_y, y_edge in (
+        ("gauche", "left", 1.0, offset[1] + max_y + 0.006),
+        ("droite", "right", -1.0, offset[1] + min_y - 0.006),
+    ):
+        pt_a: np.ndarray = np.array([0.03, sign_y * 0.07, 0.30], dtype=float)
+        pt_b: np.ndarray = np.array([x_front, y_edge, z_top], dtype=float)
+        pt_c: np.ndarray = np.array([x_back, y_edge, z_top], dtype=float)
+        verts: List[np.ndarray] = _strap_prism_vertices(pt_a, pt_b, pt_c, thickness=0.004)
+        v_str: str = " ".join(f"{float(coord):.5f}" for v in verts for coord in v)
+        mesh_name: str = f"sangle_{label}"
+        asset_el.append(ET.Element("mesh", {"name": mesh_name, "vertex": v_str}))
+
+        strap_body: ET.Element = ET.Element("body", {"name": mesh_name})
+        strap_body.append(
+            ET.Element(
+                "geom",
+                {
+                    "name": mesh_name,
+                    "type": "mesh",
+                    "mesh": mesh_name,
+                    "rgba": "1 0.45 0 0.35",
+                    "contype": "1",
+                    "conaffinity": "1",
+                    "group": "0",
+                    "density": "0",
+                },
+            )
+        )
+        torso_body.append(strap_body)
+        for j_link in ("shoulder_pitch_link", "shoulder_roll_link", "shoulder_yaw_link"):
+            contact_el.append(ET.Element("exclude", {"body1": mesh_name, "body2": f"{arm_side}_{j_link}"}))
+
+
 def build_plateau9_scene(
     base_xml_path: pathlib.Path,
     json_path: pathlib.Path,
@@ -184,6 +248,7 @@ def build_plateau9_scene(
         contact_el = ET.SubElement(root, "contact")
     contact_el.append(ET.Element("exclude", {"body1": "torso_link", "body2": "plateau"}))
     contact_el.append(ET.Element("exclude", {"body1": "Yaw_Link", "body2": "plateau"}))
+    add_harness_straps(root, torso_body, contact_el, offset, specs)
 
     worldbody: Optional[ET.Element] = root.find("worldbody")
     if worldbody is None:
@@ -196,8 +261,8 @@ def build_plateau9_scene(
     qpos_vals: List[float] = [float(v) for v in key_el.get("qpos", "").split()]
     ctrl_vals: List[float] = [float(v) for v in key_el.get("ctrl", "").split()]
 
-    arm_ready_left: List[float] = [-0.15, 0.42, 0.0, 0.78, 0.0, 0.0, 0.0]
-    arm_ready_right: List[float] = [-0.15, -0.42, 0.0, 0.78, 0.0, 0.0, 0.0]
+    arm_ready_left: List[float] = [-0.35, 0.42, 0.0, -0.75, 0.0, 0.08, 0.0]
+    arm_ready_right: List[float] = [-0.35, -0.42, 0.0, -0.75, 0.0, 0.08, 0.0]
     qpos_vals[19] = 0.0
     qpos_vals[21:28] = arm_ready_left
     qpos_vals[30:37] = arm_ready_right
