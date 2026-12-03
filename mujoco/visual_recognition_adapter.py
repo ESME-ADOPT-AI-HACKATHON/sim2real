@@ -176,14 +176,10 @@ class VisualRecognitionBridge:
         p_world: np.ndarray,
         p_torso: np.ndarray,
     ) -> Tuple[np.ndarray, int, Dict[int, np.ndarray]]:
-        if self._tracking is None or not self._tracked:
+        if self._tracking is None:
             return bgr, 0, {}
         vis: np.ndarray = bgr.copy()
-        gray: np.ndarray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        hsv: np.ndarray = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         h, w = bgr.shape[:2]
-        ordered_ids: List[int] = sorted(self._tracked)
-        objs: List[Any] = [self._tracked[cid] for cid in ordered_ids]
 
         dets: List[Any] = []
         if self._yolo is not None:
@@ -211,6 +207,13 @@ class VisualRecognitionBridge:
                 1,
                 cv2.LINE_AA,
             )
+        if not self._tracked:
+            return vis, len(dets), {}
+
+        gray: np.ndarray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        hsv: np.ndarray = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        ordered_ids: List[int] = sorted(self._tracked)
+        objs: List[Any] = [self._tracked[cid] for cid in ordered_ids]
         assigned: List[Any] = self._tracking.assign_detections(objs, dets) if dets else [None] * len(objs)
 
         tray_valid: np.ndarray = (

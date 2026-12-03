@@ -24,15 +24,10 @@ Stack **Sim2Real** complète pour l'humanoïde sur roues **Unitree G1-D** équip
 
 ### Bus temps réel **CycloneDDS** intégré à la simulation (`mujoco/dds_bridge.py`)
 
-La simulation MuJoCo parle nativement le même protocole **`unitree_hg` over CycloneDDS** que le vrai robot G1-D :
-- **Publications** :
-  - `rt/lowstate` (`unitree_hg.msg.dds_.LowState_`) : états moteurs bras/torse (`q, dq, tau_est`), IMU quaternion/RPY et CRC32 ;
-  - `rt/dex1/left/state` et `rt/dex1/right/state` (`HandState_`) : course réelle des mors Dex1 ;
-  - `rt/tars/vision_detections` (`std_msgs.msg.dds_.String_` JSON) : FPS, YOLO26, détections `tracking.py` (`ORB`/`forme`/`perdu`, angle `°`, `(X, Y, Z)` cm), LiDAR min ;
-- **Abonnements** :
-  - `rt/arm_sdk` & `rt/lowcmd` (`LowCmd_`) : pilotage temps réel des 14 DDL des bras depuis un contrôleur externe (ex. `test_g1_d_arms.py --mode real --iface lo`) ;
-  - `rt/dex1/left/cmd` & `rt/dex1/right/cmd` (`HandCmd_`) : ouverture/fermeture Dex1 externe ;
-  - `rt/tars/grasp_cmd` (`String_`) : déclenchement de saisie depuis la reco vocale (`"7"`, `"case:7"`, `"pince_stylo"` ou JSON `{"case_id": 7}`).
+- **Deux modes CycloneDDS** :
+  - **Mode `SIM2SIM` (par défaut)** : MuJoCo publie `rt/lowstate`, `rt/dex1/{left,right}/state` et `rt/tars/vision_detections` et écoute `rt/arm_sdk`, `rt/lowcmd`, `rt/dex1/*/cmd` et `rt/tars/grasp_cmd` (ex. `test_g1_d_arms.py --mode real --iface lo`).
+  - **Mode `--mirror-real` (`Sim -> Real` sur G1-D réel via RJ45)** : MuJoCo **n'émet jamais sur `rt/lowstate`**. Il **écoute** le vrai robot (`rt/lowstate`, `rt/dex1/{left,right}/state`, IMU R/P/Y, défauts moteurs et nuages LiDAR **`PointCloud2_`** sur `rt/utlidar/cloud`, `rt/utlidar/cloud_deskewed`, `rt/livox/lidar`) et, **uniquement une fois armé (`ARM REAL (K)`)**, envoie les mouvements simulés en **`rt/arm_sdk` (`LowCmd_` + `CRC`)** et **`rt/dex1/{left,right}/cmd` (`HandCmd_`)** avec rampe douce (`weight 0 -> 1`), limitation de vitesse (`0.70 rad/s` bras / `1.60 rad/s` poignet) et désarmement automatique en cas de perte d'état (`>0.45 s`).
+  - **Caméra réelle optionnelle (`--real-cam 0` ou `--real-cam rs`)** : envoie le flux réel USB/V4L2 ou Intel RealSense directement dans `visual-recognition` (`YOLO26 + tracking.py`), avec repli automatique sur les caméras MuJoCo si indisponible.
 
 ---
 
@@ -94,14 +89,15 @@ env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 .venv/bin/python mujoco/test_g1_d_li
 
 Le panneau droit **FEEDBACK TEMPS REEL** affiche en direct dans la fenêtre et dans les vidéos `.mp4` :
 - **Vision équipe (`tracking.py` + `YOLO26`)** et **FPS** réel ;
-- **CycloneDDS** (`iface`, `domain`, compteurs `TX` / `RX`, indicateur `[EXT arm_sdk]` quand un contrôleur externe pilote le robot) ;
-- **Action en cours** (`SAISIE #7 -> ...`), état/course des mors **Dex1** (`OPEN`/`HOLD`), hauteur levée `dZ`, distances poignets et obstacle **LiDAR 360°** ;
+- **CycloneDDS** (`iface`, `domain`, compteurs `TX` / `RX`, indicateur `[EXT arm_sdk]` en Sim2Sim ou `REAL ARMED/DISARMED`, `Real Elb`, `IMU R/P/Y`, `Real Dex1` en `--mirror-real`) ;
+- **Action en cours** (`SAISIE #7 -> ...`), état/course des mors **Dex1** (`OPEN`/`HOLD`), hauteur levée `dZ`, distances poignets et obstacle **LiDAR 360°** (`sim_ray` ou **`LiDAR REAL`** sur `PointCloud2_`) ;
 - **Tableau `#1..#9`** par instrument : source (`ORB`, `forme`, `?`, `perdu`), angle estimé (`deg`), et coordonnées 3D temps réel `(X, Y, Z)` dans `torso_link` (`cm`).
 
 **Raccourcis clavier et boutons du cockpit :**
 - **`Z / S / Q / D`** (ou flèches) : avancer / reculer / pivoter l'AGV (`Space` = stop)
 - **`R / F`** : monter / descendre le vérin du mât télescopique
 - **`G`** : ouvrir / fermer les deux pinces **Dex1**
+- **`K`** : armer / désarmer la transmission réelle (`rt/arm_sdk` + `rt/dex1/*/cmd`) en mode `--mirror-real`
 - **`M`** : basculer la heatmap torse entre **Depth Map** exacte et **Stereo SGBM** (disparité temps réel gauche/droite)
 - **`P` / `T` / `O`** : lancer une **préhension physique complète** (`#7 pince_stylo`, `#5 pans_thor`, `#8 rouleau`)
 - **`V`** : démarrer / arrêter l'enregistrement vidéo `.mp4` (`mujoco/g1_d_grasp_demo.mp4`)
@@ -124,7 +120,9 @@ python3 mujoco/test_g1_d_arms.py --mode sim --arm right --motion all
 env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 python3 mujoco/test_g1_d_vision.py --vue
 ```
 
-### 4. Pilotage matériel sur le vrai Unitree G1-D via RJ45 (`unitree_sdk2py`)
+### 4. Mode Temps Réel **Sim -> Real** sur le vrai Unitree G1-D (RJ45)
+
+![Cockpit Sim -> Real mirror temps réel](docs/g1_d_mirror_real_sequence.png)
 
 Configurer l'interface Ethernet (exemple `enp2s0`) en IP statique sur le sous-réseau Unitree `192.168.123.x/24` :
 
@@ -132,12 +130,22 @@ Configurer l'interface Ethernet (exemple `enp2s0`) en IP statique sur le sous-r�
 nmcli con add type ethernet ifname enp2s0 con-name unitree-g1d ipv4.method manual ipv4.addresses 192.168.123.99/24
 nmcli con up unitree-g1d
 
-# 1) Sonde lecture seule (rt/lowstate) :
-python3 mujoco/test_g1_d_arms.py --mode probe --iface enp2s0
+# 1) Vérifier la connexion en lecture seule (rt/lowstate + LiDAR) :
+.venv/bin/python mujoco/test_g1_d_arms.py --mode probe --iface enp2s0
 
-# 2) Premiers mouvements sûrs (rt/arm_sdk) :
-python3 mujoco/test_g1_d_arms.py --mode real --iface enp2s0 --channel arm_sdk --arm right --motion lower
+# 2) Lancer le cockpit en miroir Sim -> Real (démarre DÉSARMÉ weight=0, appuyer sur K pour armer les bras) :
+env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 .venv/bin/python mujoco/test_g1_d_live_sensors.py \
+  --mirror-real --iface enp2s0 --domain 0 --yolo
+
+# Optionnel : brancher aussi une webcam USB (/dev/video0 -> --real-cam 0) ou RealSense (--real-cam rs) :
+env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 .venv/bin/python mujoco/test_g1_d_live_sensors.py \
+  --mirror-real --iface enp2s0 --real-cam 0 --yolo
+
+# Alternative CLI sécurisée bras seul :
+.venv/bin/python mujoco/test_g1_d_arms.py --mode real --iface enp2s0 --channel arm_sdk --arm right --motion lower
 ```
+
+> **Sécurité `--mirror-real`** : le cockpit démarre toujours **DÉSARMÉ** (`weight = 0.0`). Aucune commande `rt/arm_sdk` ni `rt/dex1/*/cmd` n'est envoyée avant que vous ne cliquiez sur **`ARM REAL (K)`** (avec présence active de `rt/lowstate` et `0` défaut moteur). Chaque armement part exactement de la posture réelle courante `q_real` et désarme automatiquement si l'état du robot cesse pendant plus de `0.45 s` ou en fermeture.
 
 ### 5. ROS 2 Humble (`g1_d_description` + `unitree_hg`)
 
