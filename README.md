@@ -41,8 +41,9 @@ Stack **Sim2Real** complète pour l'humanoïde sur roues **Unitree G1-D** équip
   - `unitree_G1_D_lab.xml` : scène complète salle d'opération (table, chariot médical, colonne, cloisons) pour LiDAR 360° et heatmaps.
   - `build_plateau9_scene.py` : régénère `unitree_G1_D_plateau.xml` depuis `config/cases_plateau9.json`.
   - `build_lab_scene.py` : génère `unitree_G1_D_lab.xml` depuis `unitree_G1_D_plateau.xml`.
-  - `dds_bridge.py` : pont **CycloneDDS** (`unitree_hg` + topics vision/saisie T.A.R.S.) entre MuJoCo et tout nœud externe.
+  - `dds_bridge.py` : pont **CycloneDDS** (`unitree_hg` + topics vision/saisie/audio T.A.R.S.) entre MuJoCo et tout nœud externe.
   - `teleimager_bridge.py` : client **ZeroMQ** compatible Unitree [`teleimager`](https://github.com/unitreerobotics/teleimager) (`head_camera`, `left_wrist_camera`, `right_wrist_camera`, stéréo binoculaire + depth `zstd`).
+  - `voice_bridge.py` : passerelle vocale offline **Vosk FR** + UDP Multicast G1 (`239.168.123.161:5555`) + `rt/audio_msg` + retour TTS/LED `AudioClient`.
   - `visual_recognition_adapter.py` : pont direct vers [`ESME-ADOPT-AI-HACKATHON/visual-recognition`](https://github.com/ESME-ADOPT-AI-HACKATHON/visual-recognition) (`tracking.py` + `YOLO26n-seg`).
   - `test_g1_d_live_sensors.py` : cockpit temps réel (6 flux live + panneau **Feedback Temps Réel** + **CycloneDDS** + **préhension physique IK** + enregistrement `.mp4`).
   - `test_g1_d_vision.py` : calibration et benchmark `StereoSGBM` + caméras poignets (`--vue` pour viewer 3D MuJoCo).
@@ -162,4 +163,14 @@ ros2 launch g1_d_description display_g1_d.launch.py
 ### 6. Branchement des modules équipe (`visual-recognition` & reco vocale)
 
 - **Vision (`ESME-ADOPT-AI-HACKATHON/visual-recognition`)** : directement branché via [`visual_recognition_adapter.py`](mujoco/visual_recognition_adapter.py) (`tracking.grabcut_mask`, `make_reference`, `Tracked.update` + `--yolo`), initialisé sans HSV depuis `config/cases_plateau9.json`, et publié en temps réel en JSON sur `rt/tars/vision_detections` (CycloneDDS).
-- **Reconnaissance vocale** : publier le numéro de case (`"7"`) ou nom d'instrument (`"pince_stylo"`, `{"case_id": 7}`) sur le topic CycloneDDS **`rt/tars/grasp_cmd`** (`std_msgs.msg.dds_.String_`) pour déclencher immédiatement la saisie physique en simulation ou sur le robot.
+- **Reconnaissance vocale (Vosk FR + Unitree Audio SDK)** via [`voice_bridge.py`](mujoco/voice_bridge.py) :
+  - Écoute simultanément **`rt/tars/grasp_cmd`**, **`rt/audio_msg`** (`String_` CycloneDDS), le flux micro brut du G1-D (**UDP Multicast `239.168.123.161:5555`**, `16 kHz` mono PCM), un fichier `.wav` (`--voice-wav`) ou le micro PC (`--voice-mic` via `pw-record`/`arecord`).
+  - Le parseur FR/EN comprend les phrases naturelles (*« passe la pince stylo »*, *« seringue »*, *« pansement thoracique »*, *« ciseaux »*, *« ouvre »*, *« ferme »*, *« stop »*, *« désarme »*) ainsi que le JSON (`{"case_id": 7}` ou `{"text": "..."}`).
+  - Modèle Vosk FR pré-téléchargé dans `models/vosk-model-small-fr-0.22` *(ignoré par git)* ou détecté automatiquement dans `../voice-recognition`, `../speech-recognition`, `VOSK_MODEL_PATH`, `--vosk-model <dir>`.
+  ```bash
+  # Sim2Sim avec micro PC + grammaire chirurgicale FR Vosk :
+  env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 .venv/bin/python mujoco/test_g1_d_live_sensors.py --iface lo --yolo --voice --voice-mic --voice-grammar
+
+  # Sim -> Real avec micro embarqué du G1-D (239.168.123.161:5555) + TTS/LED :
+  env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 .venv/bin/python mujoco/test_g1_d_live_sensors.py --mirror-real --iface enp2s0 --teleimager-host 192.168.123.164 --yolo --voice --voice-grammar --voice-tts
+  ```

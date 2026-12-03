@@ -18,6 +18,7 @@ if str(pathlib.Path(__file__).resolve().parent) not in sys.path:
 from dds_bridge import DdsBridgeConfig, DdsSnapshotStats, G1DDdsBridge, RealRobotFeedback
 from teleimager_bridge import TeleimagerBridge, TeleimagerConfig, TeleimagerFrameSet
 from visual_recognition_adapter import TrackedTelemetry, VisualRecognitionBridge, VisualRecognitionConfig
+from voice_bridge import VoiceBridge, VoiceCommand, VoiceConfig, VoiceSnapshot
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,13 @@ class LiveSensorConfig:
     real_wrist_r_source: str = ""
     teleimager_host: str = ""
     teleimager_port: int = 60000
+    voice_enabled: bool = False
+    voice_mic: bool = False
+    voice_robot_mcast: bool = False
+    voice_wav_path: str = ""
+    vosk_model_hint: Optional[str] = None
+    voice_grammar: bool = False
+    voice_tts: bool = False
 
 
 class _RealCameraReader:
@@ -375,6 +383,20 @@ class G1DLiveSensors:
                 tile_h=cfg.tile_h,
             )
         )
+        self._voice: VoiceBridge = VoiceBridge(
+            VoiceConfig(
+                enabled=cfg.voice_enabled,
+                mic_local=cfg.voice_mic,
+                robot_mcast=cfg.voice_robot_mcast,
+                wav_path=cfg.voice_wav_path,
+                vosk_model_hint=cfg.vosk_model_hint,
+                use_grammar=cfg.voice_grammar,
+                tts_enabled=cfg.voice_tts,
+                iface=cfg.dds_iface,
+                domain_id=cfg.dds_domain,
+            ),
+            name_to_case=name_map,
+        )
         self._cmd_q_l: np.ndarray = np.array(ARM_PRESETS[1][0], dtype=float)
         self._cmd_q_r: np.ndarray = np.array(ARM_PRESETS[1][1], dtype=float)
         self._cmd_grip_l: float = 0.041
@@ -580,10 +602,43 @@ class G1DLiveSensors:
                 ctrl_state.grasp_active = False
                 ctrl_state.grasp_stage = "done"
 
+    def _process_voice_inputs(self, ctrl_state: LiveControlState) -> None:
+        for raw_txt, src_topic in self._dds.pop_voice_messages():
+            self._voice.submit_text(raw_txt, src_topic)
+
+        cmds: List[VoiceCommand] = self._voice.pop_commands()
+        fallback_case: Optional[int] = self._dds.pop_grasp_case_id()
+        if not cmds and fallback_case is not None:
+            self.start_grasp_demo(ctrl_state, fallback_case)
+            return
+
+        for cmd in cmds:
+            if cmd.kind == "disarm":
+                ctrl_state.grasp_active = False
+                ctrl_state.grasp_stage = "voice_disarm"
+                ctrl_state.v_lin = 0.0
+                ctrl_state.v_ang = 0.0
+                ctrl_state.mirror_arm_pending = False
+                self._dds.set_mirror_armed(False)
+            elif cmd.kind == "stop":
+                ctrl_state.grasp_active = False
+                ctrl_state.grasp_stage = "voice_stop"
+                ctrl_state.v_lin = 0.0
+                ctrl_state.v_ang = 0.0
+            elif cmd.kind == "reset":
+                self.reset(ctrl_state)
+            elif cmd.kind == "gripper":
+                ctrl_state.gripper_close = cmd.arg_str == "close"
+            elif cmd.kind == "lift":
+                ctrl_state.lift_each_m = float(np.clip(ctrl_state.lift_each_m + float(cmd.arg_str), 0.0, 0.21))
+            elif cmd.kind == "preset" and cmd.case_id is not None:
+                ctrl_state.grasp_active = False
+                ctrl_state.arm_preset = cmd.case_id
+            elif cmd.kind == "grasp" and cmd.case_id is not None:
+                self.start_grasp_demo(ctrl_state, cmd.case_id)
+
     def step_and_capture(self, ctrl_state: LiveControlState) -> Tuple[np.ndarray, Dict[str, float]]:
-        ext_case: Optional[int] = self._dds.pop_grasp_case_id()
-        if ext_case is not None:
-            self.start_grasp_demo(ctrl_state, ext_case)
+        self._process_voice_inputs(ctrl_state)
 
         with self._lock:
             if ctrl_state.grasp_active:
@@ -766,6 +821,7 @@ class G1DLiveSensors:
 
         vis_tag: str = "Team YOLO+ORB" if self._team_vision.yolo_active else "Team tracking.py"
         dds_stats: DdsSnapshotStats = self._dds.stats()
+        voice_snap: VoiceSnapshot = self._voice.snapshot()
         self._dds.publish_vision_payload(
             {
                 "backend": vis_tag,
@@ -781,6 +837,13 @@ class G1DLiveSensors:
                 "lidar_min_m": round(min_lidar_m, 3),
                 "lidar_min_deg": round(min_lidar_deg, 1),
                 "grasp_stage": ctrl_state.grasp_stage,
+                "voice": {
+                    "vosk_ready": voice_snap.vosk_ready,
+                    "model": voice_snap.model_label,
+                    "last_transcript": voice_snap.last_transcript,
+                    "last_action": voice_snap.last_action,
+                    "cmd_count": voice_snap.cmd_count,
+                },
                 "objects": [
                     {
                         "id": t.case_id,
@@ -839,9 +902,11 @@ class G1DLiveSensors:
             "using_real_wl": 1.0 if using_real_wl else 0.0,
             "using_real_wr": 1.0 if using_real_wr else 0.0,
             "using_real_lidar": 1.0 if lidar_source == "real" else 0.0,
+            "voice_cmds": float(voice_snap.cmd_count),
+            "vosk_ready": 1.0 if voice_snap.vosk_ready else 0.0,
         }
         panel: np.ndarray = self._render_telemetry_panel(
-            ctrl_state, metrics, vis_tag, dds_stats, real_fb, lidar_source, cam_source_tag
+            ctrl_state, metrics, vis_tag, dds_stats, real_fb, lidar_source, cam_source_tag, voice_snap
         )
         grid: np.ndarray = np.hstack([cam_grid, panel])
         return grid, metrics
@@ -855,6 +920,7 @@ class G1DLiveSensors:
         real_fb: RealRobotFeedback,
         lidar_source: str,
         cam_source_tag: str,
+        voice_snap: VoiceSnapshot,
     ) -> np.ndarray:
         panel_h: int = self._cfg.tile_h * 2
         panel_w: int = self._cfg.panel_w
@@ -982,7 +1048,7 @@ class G1DLiveSensors:
             cv2.putText(bgr, ang_s, (158, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.33, col, 1, cv2.LINE_AA)
             cv2.putText(bgr, xyz_s, (198, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.33, col, 1, cv2.LINE_AA)
 
-        cv2.line(bgr, (6, 386), (panel_w - 6, 386), (75, 65, 55), 1)
+        cv2.line(bgr, (6, 381), (panel_w - 6, 381), (75, 65, 55), 1)
         cam_tag: str = cam_source_tag
         ld_tag: str = real_fb.lidar_topic.split("/")[-1] if real_fb.has_real_lidar else "sim_ray"
         if self._cfg.mirror_real:
@@ -992,7 +1058,7 @@ class G1DLiveSensors:
                 cv2.putText(
                     bgr,
                     f"REAL {arm_lbl} | age:{real_fb.state_age_s:.2f}s | FLT:{real_fb.fault_count}",
-                    (8, 404),
+                    (8, 396),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.34,
                     st_col,
@@ -1003,7 +1069,7 @@ class G1DLiveSensors:
                 cv2.putText(
                     bgr,
                     f"Real Elb:{real_fb.q_left[3]:+.2f}/{real_fb.q_right[3]:+.2f} IMU:{r_deg:+.0f}/{p_deg:+.0f}/{y_deg:+.0f}",
-                    (8, 421),
+                    (8, 411),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.33,
                     (225, 235, 245),
@@ -1013,7 +1079,7 @@ class G1DLiveSensors:
                 cv2.putText(
                     bgr,
                     f"Real Dex1:{real_fb.dex1_l_mm:.0f}/{real_fb.dex1_r_mm:.0f}mm | SimElb:{metrics['sim_elb_l']:+.2f}/{metrics['sim_elb_r']:+.2f}",
-                    (8, 438),
+                    (8, 426),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.32,
                     (195, 215, 230),
@@ -1024,7 +1090,7 @@ class G1DLiveSensors:
                 cv2.putText(
                     bgr,
                     f"ATTENTE rt/lowstate sur {dds_stats.iface} (RX:{dds_stats.rx_lowstate})",
-                    (8, 404),
+                    (8, 396),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.33,
                     (80, 110, 255),
@@ -1034,7 +1100,7 @@ class G1DLiveSensors:
                 cv2.putText(
                     bgr,
                     f"Sim Elb L/R:{metrics['sim_elb_l']:+.2f}/{metrics['sim_elb_r']:+.2f} | Dex1:{gl_mm:.0f}/{gr_mm:.0f}mm",
-                    (8, 421),
+                    (8, 411),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.33,
                     (190, 200, 215),
@@ -1043,8 +1109,8 @@ class G1DLiveSensors:
                 )
                 cv2.putText(
                     bgr,
-                    f"Branchez RJ45 + activez Arm SDK sur G1-D",
-                    (8, 438),
+                    "Branchez RJ45 + activez Arm SDK sur G1-D",
+                    (8, 426),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.32,
                     (150, 175, 210),
@@ -1054,7 +1120,7 @@ class G1DLiveSensors:
             cv2.putText(
                 bgr,
                 f"Cam:{cam_tag} | LiDAR:{ld_tag} ({dds_stats.rx_lidar}) | TX:{dds_stats.tx_arm_cmd}",
-                (8, 454),
+                (8, 441),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.32,
                 (140, 225, 255),
@@ -1065,7 +1131,7 @@ class G1DLiveSensors:
             cv2.putText(
                 bgr,
                 f"Mode SIM2SIM [rt/lowstate TX:{dds_stats.tx_lowstate}]",
-                (8, 408),
+                (8, 396),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.34,
                 (160, 215, 240),
@@ -1075,7 +1141,7 @@ class G1DLiveSensors:
             cv2.putText(
                 bgr,
                 f"Sim Elb L/R:{metrics['sim_elb_l']:+.2f}/{metrics['sim_elb_r']:+.2f} | RX cmd:{dds_stats.rx_arm_cmd}",
-                (8, 427),
+                (8, 413),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.33,
                 (195, 215, 230),
@@ -1085,7 +1151,7 @@ class G1DLiveSensors:
             cv2.putText(
                 bgr,
                 f"Cam:{cam_tag} | LiDAR:{ld_tag} | (--mirror-real pour reel)",
-                (8, 446),
+                (8, 430),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.32,
                 (145, 170, 195),
@@ -1093,10 +1159,22 @@ class G1DLiveSensors:
                 cv2.LINE_AA,
             )
 
+        if voice_snap.last_transcript:
+            v_col: Tuple[int, int, int] = (95, 240, 140) if voice_snap.last_action else (90, 200, 255)
+            v_txt: str = f"Voix: '{voice_snap.last_transcript[:17]}' -> {voice_snap.last_action or '?'}"
+        elif voice_snap.vosk_ready:
+            v_col = (110, 220, 255)
+            src_mode: str = "mic+mcast" if (voice_snap.mic_active and voice_snap.mcast_active) else "mic" if voice_snap.mic_active else "mcast" if voice_snap.mcast_active else "dds/wav"
+            v_txt = f"Vosk FR [{voice_snap.model_label[:16]}] ({src_mode})"
+        else:
+            v_col = (145, 165, 185)
+            v_txt = "Voix DDS [rt/audio_msg + grasp_cmd] (--voice)"
+        cv2.putText(bgr, v_txt[:48], (8, 457), cv2.FONT_HERSHEY_SIMPLEX, 0.32, v_col, 1, cv2.LINE_AA)
+
         cv2.putText(
             bgr,
             "[P/T/O]=Grasp [K]=Arm [M]=SGBM [V]=MP4 [G]=Dex1 [X]=Reset",
-            (6, panel_h - 8),
+            (6, panel_h - 7),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.30,
             (150, 165, 180),
@@ -1367,6 +1445,7 @@ class G1DLiveSensors:
         return out, min_lidar_m, min_az_deg, agv_min_m, lidar_src
 
     def close(self) -> None:
+        self._voice.close()
         self._teleimager.close()
         self._real_wrist_l.close()
         self._real_wrist_r.close()
@@ -1454,14 +1533,18 @@ def run_snapshot(xml_path: pathlib.Path, out_path: pathlib.Path, cfg: LiveSensor
         sim.reset(state)
         if cfg.teleimager_host:
             time.sleep(0.45)
+        if cfg.voice_wav_path:
+            time.sleep(0.85)
         grid, metrics = sim.step_and_capture(state)
         cv2.imwrite(str(out_path), cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
         dds_st: DdsSnapshotStats = sim._dds.stats()
+        v_st: VoiceSnapshot = sim._voice.snapshot()
         print(
             f"LIVE_SENSORS_SNAPSHOT_OK vision={sim._team_vision.backend_label} detected={int(metrics['detected'])}/9 "
             f"dds={'ON' if dds_st.connected else 'OFF'} mirror={cfg.mirror_real} tx={dds_st.tx_lowstate} "
             f"rx_ls={dds_st.rx_lowstate} rx_ld={dds_st.rx_lidar} real_cam={bool(metrics['using_real_cam'])} "
             f"real_wl={bool(metrics['using_real_wl'])} real_wr={bool(metrics['using_real_wr'])} "
+            f"vosk={v_st.vosk_ready} voice_cmds={v_st.cmd_count} "
             f"min_stereo={metrics['min_stereo_m']:.2f}m min_lidar={metrics['min_lidar_m']:.2f}m "
             f"agv_min={metrics['agv_min_m']:.2f}m out={out_path}"
         )
@@ -1707,6 +1790,13 @@ def main() -> int:
     real_wrist_r_source: str = _parse_arg("--real-wrist-r", "")
     teleimager_host: str = _parse_arg("--teleimager-host", "")
     teleimager_port: int = int(_parse_arg("--teleimager-port", "60000"))
+    voice_enabled: bool = "--voice" in sys.argv
+    voice_mic: bool = "--voice-mic" in sys.argv
+    voice_robot: bool = ("--voice-robot" in sys.argv) or (voice_enabled and mirror_real)
+    voice_wav_path: str = _parse_arg("--voice-wav", "")
+    vosk_model_hint: Optional[str] = _parse_arg("--vosk-model", "") or None
+    voice_grammar: bool = "--voice-grammar" in sys.argv
+    voice_tts: bool = "--voice-tts" in sys.argv
     enable_yolo: Optional[bool] = True if "--yolo" in sys.argv else False if "--no-yolo" in sys.argv else None
 
     if mirror_real and dds_iface != "lo" and "--yes" not in sys.argv and "--snapshot" not in sys.argv:
@@ -1735,6 +1825,13 @@ def main() -> int:
         real_wrist_r_source=real_wrist_r_source,
         teleimager_host=teleimager_host,
         teleimager_port=teleimager_port,
+        voice_enabled=voice_enabled,
+        voice_mic=voice_mic,
+        voice_robot_mcast=voice_robot,
+        voice_wav_path=voice_wav_path,
+        vosk_model_hint=vosk_model_hint,
+        voice_grammar=voice_grammar,
+        voice_tts=voice_tts,
     )
 
     if "--demo-grasp" in sys.argv:

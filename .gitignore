@@ -6,6 +6,7 @@ build/
 install/
 log/
 COLCON_IGNORE
+models/
 mujoco/*.png
 mujoco/*.mp4
 simulink/**/slprj/

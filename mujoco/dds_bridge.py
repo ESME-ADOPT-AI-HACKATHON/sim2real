@@ -51,6 +51,7 @@ class DdsBridgeConfig:
     topic_hand_r_cmd: str = "rt/dex1/right/cmd"
     topic_vision: str = "rt/tars/vision_detections"
     topic_grasp_cmd: str = "rt/tars/grasp_cmd"
+    topic_audio_msg: str = "rt/audio_msg"
     topic_lidar_ut: str = "rt/utlidar/cloud"
     topic_lidar_ut_deskew: str = "rt/utlidar/cloud_deskewed"
     topic_lidar_livox: str = "rt/livox/lidar"
@@ -178,6 +179,7 @@ class G1DDdsBridge:
         self._ext_grip_l: Optional[float] = None
         self._ext_grip_r: Optional[float] = None
         self._pending_case: Optional[int] = None
+        self._voice_messages: List[Tuple[str, str]] = []
 
         self._real_q_left: np.ndarray = np.zeros(7, dtype=float)
         self._real_q_right: np.ndarray = np.zeros(7, dtype=float)
@@ -251,7 +253,9 @@ class G1DDdsBridge:
 
             sub_gr = ChannelSubscriber(self._cfg.topic_grasp_cmd, String_)
             sub_gr.Init(self._on_grasp_cmd, 10)
-            self._subs = [sub_gr]
+            sub_au = ChannelSubscriber(self._cfg.topic_audio_msg, String_)
+            sub_au.Init(self._on_audio_msg, 10)
+            self._subs = [sub_gr, sub_au]
 
             if self._cfg.mirror_real:
                 self._arm_cmd_msg = unitree_hg_msg_dds__LowCmd_()
@@ -390,6 +394,9 @@ class G1DDdsBridge:
             raw: str = str(getattr(msg, "data", "")).strip()
             if not raw:
                 return
+            with self._lock:
+                self._voice_messages.append((raw, self._cfg.topic_grasp_cmd))
+                self._rx_grasp_cmd += 1
             case_id: Optional[int] = None
             if raw.isdigit():
                 case_id = int(raw)
@@ -408,9 +415,22 @@ class G1DDdsBridge:
             if case_id is not None and 1 <= case_id <= 9:
                 with self._lock:
                     self._pending_case = case_id
-                    self._rx_grasp_cmd += 1
         except (ValueError, TypeError, json.JSONDecodeError):
             return
+
+    def _on_audio_msg(self, msg: Any) -> None:
+        raw: str = str(getattr(msg, "data", "")).strip()
+        if not raw:
+            return
+        with self._lock:
+            self._voice_messages.append((raw, self._cfg.topic_audio_msg))
+            self._rx_grasp_cmd += 1
+
+    def pop_voice_messages(self) -> List[Tuple[str, str]]:
+        with self._lock:
+            items: List[Tuple[str, str]] = list(self._voice_messages)
+            self._voice_messages.clear()
+            return items
 
     def read_external_arm_cmd(self) -> Optional[Tuple[np.ndarray, np.ndarray, float, Optional[float], Optional[float]]]:
         with self._lock:
