@@ -1,0 +1,8 @@
+cyclonedds==0.10.2
+mujoco==3.17.0
+numpy==2.2.6
+opencv-python==5.1.0.95
+pyzmq==27.3.0
+ultralytics==8.4.225
+unitree-sdk2py==1.0.1
+vosk==0.3.45
