@@ -306,8 +306,8 @@ def _solve_case_poses(
     q_measured: np.ndarray = np.array([start_pose[m] for m in motors], dtype=float)
     sign_y: float = 1.0 if side == "right" else -1.0
     q_abduct: np.ndarray = q_measured.copy()
-    q_abduct[1] = -0.58 * sign_y
-    q_clear: np.ndarray = np.array([-0.25, -0.58 * sign_y, 0.0, -0.85, 0.0, 0.30, 0.0], dtype=float)
+    q_abduct[1] = -0.75 * sign_y
+    q_clear: np.ndarray = np.array([-0.25, -0.75 * sign_y, 0.0, -0.85, 0.0, 0.30, 0.0], dtype=float)
     fwd_grasp: np.ndarray = np.array([0.42, 0.10 * sign_y, -0.90], dtype=float)
     fwd_lift: np.ndarray = np.array([0.48, 0.12 * sign_y, -0.87], dtype=float)
 
