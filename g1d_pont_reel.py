@@ -305,6 +305,8 @@ def _solve_case_poses(
     p0: np.ndarray = data.xpos[bid].copy()
     q_measured: np.ndarray = np.array([start_pose[m] for m in motors], dtype=float)
     sign_y: float = 1.0 if side == "right" else -1.0
+    q_abduct: np.ndarray = q_measured.copy()
+    q_abduct[1] = -0.58 * sign_y
     q_clear: np.ndarray = np.array([-0.25, -0.58 * sign_y, 0.0, -0.85, 0.0, 0.30, 0.0], dtype=float)
     fwd_grasp: np.ndarray = np.array([0.42, 0.10 * sign_y, -0.90], dtype=float)
     fwd_lift: np.ndarray = np.array([0.48, 0.12 * sign_y, -0.87], dtype=float)
@@ -335,11 +337,12 @@ def _solve_case_poses(
         raise ValueError(
             f"IK failed on case {case_id} stage Lift: pos_err={ep_l * 1e3:.1f}mm, pen={pen_l * 1e3:.1f}mm"
         )
-    return q_measured, q_clear, q_above, q_grasp, q_lift, model, data, q_idx
+    return q_measured, q_abduct, q_clear, q_above, q_grasp, q_lift, model, data, q_idx
 
 
 def _build_case_stages(
     q_measured: np.ndarray,
+    q_abduct: np.ndarray,
     q_clear: np.ndarray,
     q_above: np.ndarray,
     q_grasp: np.ndarray,
@@ -347,8 +350,9 @@ def _build_case_stages(
     grip: GripperTargets,
     jusqua: str | None = None,
 ) -> list[TrajectoryStage]:
-    """Build ordered grasp stages with Clear entry/exit, optionally stopping after `jusqua`."""
+    """Build ordered grasp stages with Abduct+Clear entry/exit, optionally stopping after `jusqua`."""
     all_stages: list[TrajectoryStage] = [
+        TrajectoryStage("Abduct", q_abduct, grip.q_pre_open),
         TrajectoryStage("Clear", q_clear, grip.q_pre_open),
         TrajectoryStage("Above", q_above, grip.q_pre_open),
         TrajectoryStage("Descend", q_grasp, grip.q_pre_open),
@@ -358,6 +362,7 @@ def _build_case_stages(
         TrajectoryStage("Release", q_grasp, grip.q_pre_open),
         TrajectoryStage("Retract", q_above, grip.q_pre_open),
         TrajectoryStage("ClearReturn", q_clear, grip.q_pre_open),
+        TrajectoryStage("AbductReturn", q_abduct, grip.q_pre_open),
         TrajectoryStage("Return", q_measured, 0.041),
     ]
     if jusqua is None:
@@ -377,25 +382,26 @@ def plan_case_trajectory(
     case_id: int,
     start_pose: dict[int, float],
     jusqua: str | None = None,
-) -> tuple[str, np.ndarray, np.ndarray, list[TrajectoryStage]]:
+) -> tuple[str, np.ndarray, np.ndarray, np.ndarray, list[TrajectoryStage]]:
     """Plan, verify 20ms collision-free path including return, and return stages."""
     side, angle_mors, grip = _load_case_entry(cases_json, case_id)
-    q_measured, q_clear, q_above, q_grasp, q_lift, model, data, q_idx = _solve_case_poses(
+    q_measured, q_abduct, q_clear, q_above, q_grasp, q_lift, model, data, q_idx = _solve_case_poses(
         xml_path, case_id, side, angle_mors, start_pose
     )
     stages: list[TrajectoryStage] = _build_case_stages(
-        q_measured, q_clear, q_above, q_grasp, q_lift, grip, jusqua=jusqua
+        q_measured, q_abduct, q_clear, q_above, q_grasp, q_lift, grip, jusqua=jusqua
     )
     motors: tuple[int, ...] = RIGHT_ARM_MOTORS if side == "right" else LEFT_ARM_MOTORS
     max_v: np.ndarray = np.array([MAX_VEL_RAD_S[m] for m in motors], dtype=float)
     check_waypoints: list[tuple[str, np.ndarray]] = [(st.name, st.q_arm) for st in stages]
     if jusqua is not None:
         check_waypoints.append(("ClearReturn", q_clear))
+        check_waypoints.append(("AbductReturn", q_abduct))
         check_waypoints.append(("Return", q_measured))
     verify_trajectory_collision_free(
         model, data, side, q_idx, check_waypoints, q_measured, max_v, dt_s=0.02, max_pen_m=MAX_IK_PEN_M
     )
-    return side, q_clear, q_above, stages
+    return side, q_abduct, q_clear, q_above, stages
 
 
 def wait_until_reached(
@@ -458,6 +464,7 @@ def safe_shutdown_return(
     q_above_safe: np.ndarray | None,
     in_cell: bool,
     needs_return: bool,
+    q_abduct_safe: np.ndarray | None = None,
 ) -> list[str]:
     """Return safely to start_pose (via Above only if in_cell) and report any errors."""
     errors: list[str] = []
@@ -469,6 +476,8 @@ def safe_shutdown_return(
         steps.append(("Above", q_above_safe, 4.0, 0.02))
     if planned_side is not None and q_clear_safe is not None:
         steps.append(("ClearReturn", q_clear_safe, 4.0, 0.02))
+    if planned_side is not None and q_abduct_safe is not None:
+        steps.append(("AbductReturn", q_abduct_safe, 4.0, 0.02))
     steps.append(("Return", None, 8.0, 0.01))
 
     for step_name, arm_q, timeout_s, tol_rad in steps:
@@ -528,11 +537,12 @@ def main() -> int:
     print(f"[BRIDGE] pose mesuree depart : { {k: round(v, 3) for k, v in start_pose.items()} }", flush=True)
 
     planned_side: str | None = None
+    q_abduct_safe: np.ndarray | None = None
     q_clear_safe: np.ndarray | None = None
     q_above_safe: np.ndarray | None = None
     stages: list[TrajectoryStage] = []
     if cfg.case_id is not None:
-        planned_side, q_clear_safe, q_above_safe, stages = plan_case_trajectory(
+        planned_side, q_abduct_safe, q_clear_safe, q_above_safe, stages = plan_case_trajectory(
             xml_path, cases_json, cfg.case_id, start_pose, jusqua=cfg.jusqua
         )
         print(f"[BRIDGE] plan valide ({len(stages)} etapes, side={planned_side}) :", flush=True)
@@ -584,6 +594,7 @@ def main() -> int:
                 q_above_safe=q_above_safe,
                 in_cell=in_cell,
                 needs_return=needs_return,
+                q_abduct_safe=q_abduct_safe,
             )
         finally:
             bridge.stop()
