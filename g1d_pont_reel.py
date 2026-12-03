@@ -54,20 +54,20 @@ JOINT_LIMITS: dict[int, tuple[float, float]] = {
 }
 
 MAX_VEL_RAD_S: dict[int, float] = {
-    15: 0.7,
-    16: 0.7,
-    17: 0.7,
-    18: 0.7,
-    19: 1.0,
-    20: 1.0,
-    21: 1.0,
-    22: 0.7,
-    23: 0.7,
-    24: 0.7,
-    25: 0.7,
-    26: 1.0,
-    27: 1.0,
-    28: 1.0,
+    15: 0.5,
+    16: 0.5,
+    17: 0.5,
+    18: 0.5,
+    19: 0.7,
+    20: 0.7,
+    21: 0.7,
+    22: 0.5,
+    23: 0.5,
+    24: 0.5,
+    25: 0.5,
+    26: 0.7,
+    27: 0.7,
+    28: 0.7,
     31: 2.0,
     33: 2.0,
 }
@@ -92,7 +92,7 @@ class TrajectoryStage:
     name: str
     q_arm: np.ndarray
     grip_slide_m: float
-    timeout_s: float = 6.0
+    timeout_s: float = 10.0
 
 
 def motor_gains(motor_idx: int) -> tuple[float, float]:
@@ -410,8 +410,9 @@ def wait_until_reached(
     desired: dict[int, float],
     timeout_s: float,
     tol_rad: float = 0.01,
-    stall_tol_rad: float = 0.25,
-    stall_timeout_s: float = 0.40,
+    meas_tol_rad: float = 0.16,
+    stall_tol_rad: float = 0.55,
+    stall_timeout_s: float = 0.80,
 ) -> None:
     """Wait until targeted joints reach target (and measured pose when active) or abort on stall."""
     deadline: float = time.monotonic() + timeout_s
@@ -443,7 +444,7 @@ def wait_until_reached(
             else:
                 stall_since = None
 
-        meas_ok: bool = all(abs(meas[mid] - desired[mid]) < 0.06 for mid in arm_ids)
+        meas_ok: bool = all(abs(meas[mid] - desired[mid]) < meas_tol_rad for mid in arm_ids)
         if pub_ok and meas_ok:
             return
         time.sleep(0.02)
@@ -473,12 +474,12 @@ def safe_shutdown_return(
 
     steps: list[tuple[str, np.ndarray | None, float, float]] = []
     if in_cell and planned_side is not None and q_above_safe is not None:
-        steps.append(("Above", q_above_safe, 4.0, 0.02))
+        steps.append(("Above", q_above_safe, 8.0, 0.02))
     if planned_side is not None and q_clear_safe is not None:
-        steps.append(("ClearReturn", q_clear_safe, 4.0, 0.02))
+        steps.append(("ClearReturn", q_clear_safe, 8.0, 0.02))
     if planned_side is not None and q_abduct_safe is not None:
-        steps.append(("AbductReturn", q_abduct_safe, 4.0, 0.02))
-    steps.append(("Return", None, 8.0, 0.01))
+        steps.append(("AbductReturn", q_abduct_safe, 8.0, 0.02))
+    steps.append(("Return", None, 10.0, 0.01))
 
     for step_name, arm_q, timeout_s, tol_rad in steps:
         if not pub_thread.is_alive():
