@@ -14,13 +14,11 @@
 ## Rendu
 
 - Dépôt : `https://github.com/ESME-ADOPT-AI-HACKATHON/sim2real`
-- Tag de la version (`review-v1`, `review-v2`…) : `review-v3`
-- Version précédente relue, et ce qui a changé depuis `review-v2` (`20a6629`) :
-  - **🔴 1.1 (Plateau dans les obstacles)** : `_arm_penetration_depth` inclut désormais `"plateau"`, `"plat_"` et `"cell_"` (`mujoco/ik_grasp_planner.py:177-186`).
-  - **🔴 1.2 (Chemin vérifié toutes les 20 ms)** : `verify_trajectory_collision_free` simule le chemin écrêté en vitesse toutes les `20 ms` sur **toute la séquence y compris le retour** (`Clear -> ... -> ClearReturn -> Return`) et lève `ValueError` si `penetration > 2 mm` (`mujoco/ik_grasp_planner.py:322-357`, `g1d_pont_reel.py:390-400`).
-  - **🔴 1.3 (Étape de dégagement `Clear`)** : ajout de l'étape `Clear` (`[-0.25, -0.58*sy, 0.0, -0.85, 0.0, 0.30, 0.0]`) avant `Above` et de `ClearReturn` avant `Return` (y compris dans `finally` sur `Ctrl-C`) (`g1d_pont_reel.py:310,350-360,510-528`).
-  - **🔴 1.4 (Bras bloqué qui arrête tout)** : `wait_until_reached` vérifie désormais la pose **mesurée** sur `rt/lowstate` (`measured_pose`) et lève `RuntimeError` si l'erreur de suivi sur un axe du bras dépasse `0.25 rad` pendant `> 0.40 s` (`g1d_pont_reel.py:194-200,403-444`).
-  - **Simulation alignée sur le pont** : `test_g1_d_live_sensors.py:506-532` utilise exactement la même trajectoire (`Clear`, `dz_above=85mm`, `dz_lift=125mm`).
+- Tag de la version (`review-v1`, `review-v2`…) : `review-v4`
+- Version précédente relue, et ce qui a changé depuis `review-v3` (`2b35b67`) :
+  - **🟠 1 (Remontée `Above` dans `finally` uniquement si la pince est dans la case)** : suivi explicite de `in_cell` (`Descend..Release` jusqu'à `Retract`) et `needs_return` (remis à `False` après `Return`) dans `main()` et [`safe_shutdown_return`](g1d_pont_reel.py:452-492). Après une séquence complète terminée par `Return`, `finally` ne renvoie plus le bras vers `Above` ; hors case (`--jusqua Above`), il passe par `ClearReturn -> Return` ; dans la case uniquement, `Above -> ClearReturn -> Return`.
+  - **🟠 3 (`finally` ne tait plus ses erreurs)** : toute exception `TimeoutError`/`RuntimeError` ou arrêt du fil 250 Hz pendant le retour est affichée explicitement (`[BRIDGE] ERREUR retour securite : ...`, `g1d_pont_reel.py:477-491`) avant de couper `bridge.stop()`.
+  - **Test unitaire dédié** : `test_safe_shutdown_return_skip_and_error_reporting` ajouté dans `tests/test_g1d_pont_reel.py`.
 
 ## Ce que fait le code sur le robot
 
@@ -78,12 +76,12 @@ Hors périmètre (présents dans le dépôt, mais ne tournent pas au robot) :
 | D'où part la toute première consigne envoyée ? (attendu : la pose **mesurée** lue sur `rt/lowstate`) | `arm_from_lowstate` attend `rt/lowstate` (timeout 3.0 s), recopie `state.motor_state[i].q` sur les 35 moteurs (`mode=1`, `kp/kd` via `motor_gains`), et initialise `_published` et `_targets` à cette pose mesurée (`g1d_pont_reel.py:147-171`). |
 | Comment les vitesses sont-elles bornées, et à combien ? | Dans `publish_loop`, chaque pas à 250 Hz est écrêté à `MAX_VEL_RAD_S[mid] * PERIOD_S` (`0.7 rad/s` épaules/coudes, `1.0 rad/s` poignets, `2.0 rad/s` pinces) (`g1d_pont_reel.py:55-72`, `g1d_pont_reel.py:215-219`). |
 | Comment les butées articulaires sont-elles respectées ? | Source unique `ARM_JOINT_LIMITS_BRIDGE` utilisée à la fois dans `solve_anti_twist_ik` et dans `JOINT_LIMITS` du pont (`g1d_pont_reel.py:48-53`, `g1d_pont_reel.py:173-178`, `g1d_pont_reel.py:217-219`, `mujoco/ik_grasp_planner.py:10-30`). |
-| Que fait le robot si on appuie sur Ctrl-C ? | Le bloc `finally` remonte d'abord à `q_above_safe` (pour ne pas racler les parois), puis ramène tous les moteurs vers `start_pose` à vitesse bornée (timeout 8.0 s) avant d'arrêter le thread (`g1d_pont_reel.py:472-488`). |
+| Que fait le robot si on appuie sur Ctrl-C ? | `safe_shutdown_return` ne remonte à `Above` que si la pince est dans la case (`in_cell`), passe par `ClearReturn -> Return` si `needs_return` est vrai, affiche toute erreur de retour, puis arrête le fil (`g1d_pont_reel.py:449-492`, `g1d_pont_reel.py:576-594`). |
 | Que fait le robot si votre capteur (Leap, caméra, manette…) se tait ? | Aucun capteur externe n'est requis pendant l'exécution d'une case : le pont maintient la pose courante si aucune nouvelle cible n'est posée. |
 | Que fait le robot si `rt/lowstate` se tait ? | Si `age_s > LOWSTATE_STALE_S` (`0.5 s`), `publish_loop` remplace `targets` par `dict(self._published)` : la pose est figée immédiatement (`g1d_pont_reel.py:28`, `g1d_pont_reel.py:206-214`). |
 | Le fil qui publie vers le robot est-il séparé du calcul ? À quelle cadence publie-t-il ? | Oui : `pub_thread` exécute `publish_loop` à **250 Hz** (`PERIOD_S = 1.0 / 250.0`) avec rattrapage sans rafale (`next_t = max(next_t + PERIOD_S, time.monotonic())`) (`g1d_pont_reel.py:198-228`, `g1d_pont_reel.py:451-452`). |
 | Le dry-run est-il le comportement par défaut ? | Oui : `--envoyer` vaut `False` par défaut ; sans ce flag, `self._pub.Write(self._msg)` n'est jamais appelé (`g1d_pont_reel.py:408`, `g1d_pont_reel.py:222-223`). |
-| Que fait le script à la fin, avant de cesser de publier ? | Remonte à `Above` si nécessaire, revient doucement à `start_pose`, appelle `bridge.stop()` et `pub_thread.join(timeout=1.0)` (`g1d_pont_reel.py:472-488`). |
+| Que fait le script à la fin, avant de cesser de publier ? | Si `Return` a déjà ramené le bras au point de départ (`needs_return=False`), rien de plus n'est envoyé ; sinon `safe_shutdown_return` ramène proprement le bras sans erreur silencieuse, puis `bridge.stop()` (`g1d_pont_reel.py:452-492`, `g1d_pont_reel.py:576-594`). |
 
 ## Ce qui a été testé
 

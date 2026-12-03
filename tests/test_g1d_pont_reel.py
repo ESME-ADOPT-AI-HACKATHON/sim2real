@@ -102,6 +102,34 @@ class TestPontReelSafety(unittest.TestCase):
             bridge.stop()
             t_pub.join(timeout=1.0)
 
+    def test_safe_shutdown_return_skip_and_error_reporting(self) -> None:
+        bridge: pont.G1DRealBridge = pont.G1DRealBridge("lo", domain_id=1, envoyer=False)
+        with bridge._lock:
+            bridge._published = {mid: 0.0 for mid in pont.JOINT_LIMITS}
+            bridge._targets = dict(bridge._published)
+            bridge._t_state = time.monotonic()
+
+        dead_thread: threading.Thread = threading.Thread(target=lambda: None)
+        dead_thread.start()
+        dead_thread.join(timeout=1.0)
+
+        import numpy as np
+
+        start_pose: dict[int, float] = dict(bridge._published)
+        q_clear: np.ndarray = np.zeros(7, dtype=float)
+        q_above: np.ndarray = np.ones(7, dtype=float) * 0.3
+
+        errs_done: list[str] = pont.safe_shutdown_return(
+            bridge, dead_thread, start_pose, "right", q_clear, q_above, in_cell=False, needs_return=False
+        )
+        self.assertEqual(errs_done, [])
+
+        errs_dead: list[str] = pont.safe_shutdown_return(
+            bridge, dead_thread, start_pose, "right", q_clear, q_above, in_cell=False, needs_return=True
+        )
+        self.assertEqual(len(errs_dead), 1)
+        self.assertIn("ClearReturn", errs_dead[0])
+
 
 class TestPontAgainstMujocoLoopback(unittest.TestCase):
     """Run g1d_pont_reel.py --envoyer against a MuJoCo simulator reading rt/lowcmd."""

@@ -446,6 +446,52 @@ def wait_until_reached(
     raise TimeoutError(f"Stage timed out after {timeout_s:.1f}s (max_err={max_err:.3f} rad)")
 
 
+CELL_STAGES: frozenset[str] = frozenset({"Descend", "Close", "Lift", "Lower", "Release"})
+
+
+def safe_shutdown_return(
+    bridge: G1DRealBridge,
+    pub_thread: threading.Thread,
+    start_pose: dict[int, float],
+    planned_side: str | None,
+    q_clear_safe: np.ndarray | None,
+    q_above_safe: np.ndarray | None,
+    in_cell: bool,
+    needs_return: bool,
+) -> list[str]:
+    """Return safely to start_pose (via Above only if in_cell) and report any errors."""
+    errors: list[str] = []
+    if not needs_return:
+        return errors
+
+    steps: list[tuple[str, np.ndarray | None, float, float]] = []
+    if in_cell and planned_side is not None and q_above_safe is not None:
+        steps.append(("Above", q_above_safe, 4.0, 0.02))
+    if planned_side is not None and q_clear_safe is not None:
+        steps.append(("ClearReturn", q_clear_safe, 4.0, 0.02))
+    steps.append(("Return", None, 8.0, 0.01))
+
+    for step_name, arm_q, timeout_s, tol_rad in steps:
+        if not pub_thread.is_alive():
+            msg: str = f"retour '{step_name}' impossible: thread 250 Hz arrete"
+            errors.append(msg)
+            print(f"[BRIDGE] ERREUR retour securite : {msg}", flush=True)
+            break
+        if arm_q is not None and planned_side is not None:
+            desired: dict[int, float] = bridge.set_arm_targets(planned_side, arm_q, 0.041)
+        else:
+            desired = dict(start_pose)
+            for mid, q0 in start_pose.items():
+                bridge.set_target(mid, q0)
+        try:
+            wait_until_reached(bridge, pub_thread, desired, timeout_s, tol_rad=tol_rad)
+        except (TimeoutError, RuntimeError) as exc:
+            err_msg: str = f"retour '{step_name}' echoue: {exc}"
+            errors.append(err_msg)
+            print(f"[BRIDGE] ERREUR retour securite : {err_msg}", flush=True)
+    return errors
+
+
 def parse_args() -> BridgeConfig:
     """Parse command-line options for the 250 Hz G1-D bridge."""
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
@@ -502,9 +548,14 @@ def main() -> int:
     pub_thread: threading.Thread = threading.Thread(target=bridge.publish_loop, daemon=True)
     pub_thread.start()
 
+    in_cell: bool = False
+    needs_return: bool = False
     try:
         if stages and planned_side is not None:
             for st in stages:
+                needs_return = True
+                if st.name in CELL_STAGES:
+                    in_cell = True
                 desired: dict[int, float] = bridge.set_arm_targets(planned_side, st.q_arm, st.grip_slide_m)
                 print(
                     f"[BRIDGE] stage={st.name} side={planned_side} q={np.round(st.q_arm, 3).tolist()} "
@@ -512,6 +563,10 @@ def main() -> int:
                     flush=True,
                 )
                 wait_until_reached(bridge, pub_thread, desired, st.timeout_s)
+                if st.name == "Retract":
+                    in_cell = False
+                elif st.name == "Return":
+                    needs_return = False
         else:
             t_end: float = time.monotonic() + cfg.dry_run_duration_s
             while pub_thread.is_alive() and (cfg.envoyer or time.monotonic() < t_end):
@@ -519,28 +574,24 @@ def main() -> int:
                 print(f"[DRY-RUN] cibles={ {k: round(v, 3) for k, v in pose_now.items()} }", flush=True)
                 time.sleep(0.5)
     finally:
-        if planned_side is not None and q_above_safe is not None and pub_thread.is_alive():
-            above_desired: dict[int, float] = bridge.set_arm_targets(planned_side, q_above_safe, 0.041)
-            try:
-                wait_until_reached(bridge, pub_thread, above_desired, 4.0, tol_rad=0.02)
-            except (TimeoutError, RuntimeError):
-                pass
-        if planned_side is not None and q_clear_safe is not None and pub_thread.is_alive():
-            clear_desired: dict[int, float] = bridge.set_arm_targets(planned_side, q_clear_safe, 0.041)
-            try:
-                wait_until_reached(bridge, pub_thread, clear_desired, 4.0, tol_rad=0.02)
-            except (TimeoutError, RuntimeError):
-                pass
-        for mid, q0 in start_pose.items():
-            bridge.set_target(mid, q0)
-        if pub_thread.is_alive():
-            try:
-                wait_until_reached(bridge, pub_thread, start_pose, 8.0)
-            except (TimeoutError, RuntimeError):
-                pass
-        bridge.stop()
-        pub_thread.join(timeout=1.0)
-        print(f"[BRIDGE] arrete ; pire ecart publication : {bridge.worst_period_s * 1000.0:.1f} ms", flush=True)
+        try:
+            safe_shutdown_return(
+                bridge=bridge,
+                pub_thread=pub_thread,
+                start_pose=start_pose,
+                planned_side=planned_side,
+                q_clear_safe=q_clear_safe,
+                q_above_safe=q_above_safe,
+                in_cell=in_cell,
+                needs_return=needs_return,
+            )
+        finally:
+            bridge.stop()
+            pub_thread.join(timeout=1.0)
+            print(
+                f"[BRIDGE] arrete ; pire ecart publication : {bridge.worst_period_s * 1000.0:.1f} ms",
+                flush=True,
+            )
     return 0
 
 
