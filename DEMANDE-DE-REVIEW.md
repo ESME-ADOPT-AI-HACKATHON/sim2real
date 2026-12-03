@@ -14,16 +14,13 @@
 ## Rendu
 
 - Dépôt : `https://github.com/ESME-ADOPT-AI-HACKATHON/sim2real`
-- Tag de la version (`review-v1`, `review-v2`…) : `review-v2`
-- Version précédente relue, et ce qui a changé depuis `review-v1` (`197214b`) :
-  - **🔴 1** : `GUIDE_TEST_ROBOT_REEL.txt` entièrement réécrit pour ne décrire que `g1d_pont_reel.py` (aucun SSH, IP fournie par les mentors, tous les autres programmes fermés pendant l'essai, séquence dry-run → `--jusqua Above` → case 7 entière).
-  - **Domaine DDS par défaut du cockpit de simulation** passé à `1` (`mujoco/dds_bridge.py:33`, `mujoco/test_g1_d_live_sensors.py:41,1833`).
-  - **🟠 1** : Source unique de butées `ARM_JOINT_LIMITS_BRIDGE` partagée entre l'IK et `JOINT_LIMITS` du pont ; `solve_anti_twist_ik` renvoie `(q, pos_err_m, rot_err_rad, pen_m)` et `plan_case_trajectory` refuse toute étape avec `pos_err > 10 mm` ou `pen > 2 mm`.
-  - **🟠 2** : Pré-ouverture strictement bornée à `ouverture_max` de la case ; orientation complète des mors (`angle_mors` via `_rotation_log`) commandée ; parois physiques des cases ajoutées dans `build_plateau9_scene.py` (`22 mm` avec `contype="1"`).
-  - **🟠 3** : Attente d'arrivée réelle `wait_until_reached` (`<= 0.01 rad`, avec échéance et vérification `pub_thread.is_alive()`) au lieu de `time.sleep(hold_s)`.
-  - **🟠 4** : Pont `g1d_pont_reel.py --envoyer` testé contre un simulateur MuJoCo lisant `rt/lowcmd` et publiant `rt/lowstate` (`tests/test_g1d_pont_reel.py`).
-  - **🟠 6** : Ajout de `--jusqua Above` ; `--listen` retiré de `g1d_pont_reel.py` pour l'essai.
-  - **🟡 1–9 & ⚪ Style** : `next_t = max(next_t + PERIOD_S, time.monotonic())`, plan affiché avant `input()`, remontée à `Above` avant retour dans `finally`, erreur explicite si corps `inst_{case_id}_*` manquant, annotations Python 3.10+, docstrings Google, découpage de `plan_case_trajectory`, tests unitaires de sécurité.
+- Tag de la version (`review-v1`, `review-v2`…) : `review-v3`
+- Version précédente relue, et ce qui a changé depuis `review-v2` (`20a6629`) :
+  - **🔴 1.1 (Plateau dans les obstacles)** : `_arm_penetration_depth` inclut désormais `"plateau"`, `"plat_"` et `"cell_"` (`mujoco/ik_grasp_planner.py:177-186`).
+  - **🔴 1.2 (Chemin vérifié toutes les 20 ms)** : `verify_trajectory_collision_free` simule le chemin écrêté en vitesse toutes les `20 ms` sur **toute la séquence y compris le retour** (`Clear -> ... -> ClearReturn -> Return`) et lève `ValueError` si `penetration > 2 mm` (`mujoco/ik_grasp_planner.py:322-357`, `g1d_pont_reel.py:390-400`).
+  - **🔴 1.3 (Étape de dégagement `Clear`)** : ajout de l'étape `Clear` (`[-0.25, -0.58*sy, 0.0, -0.85, 0.0, 0.30, 0.0]`) avant `Above` et de `ClearReturn` avant `Return` (y compris dans `finally` sur `Ctrl-C`) (`g1d_pont_reel.py:310,350-360,510-528`).
+  - **🔴 1.4 (Bras bloqué qui arrête tout)** : `wait_until_reached` vérifie désormais la pose **mesurée** sur `rt/lowstate` (`measured_pose`) et lève `RuntimeError` si l'erreur de suivi sur un axe du bras dépasse `0.25 rad` pendant `> 0.40 s` (`g1d_pont_reel.py:194-200,403-444`).
+  - **Simulation alignée sur le pont** : `test_g1_d_live_sensors.py:506-532` utilise exactement la même trajectoire (`Clear`, `dz_above=85mm`, `dz_lift=125mm`).
 
 ## Ce que fait le code sur le robot
 
@@ -104,16 +101,25 @@ Hors périmètre (présents dans le dépôt, mais ne tournent pas au robot) :
    OK
    ```
 
-2. **Test dry-run `g1d_pont_reel.py --interface lo --domain 1 --case 7 --jusqua Above` (avec émetteur `rt/lowstate`)** :
-   Sortie observée (`exit code 0`) :
-   ```text
-   [BRIDGE] mode=DRY-RUN (AUCUN ENVOI) domain=1 iface=lo
-   [BRIDGE] pose mesuree depart : {15: 0.0, ..., 22: 0.08, 23: -0.56, 25: -0.95, 27: 1.2, 33: 5.2}
-   [BRIDGE] plan valide (1 etapes, side=right) :
-     - Above    q=[-0.442, -0.319, 0.084, -0.048, 1.9, 1.358, -1.5] grip_rad=4.76
-   [BRIDGE] stage=Above side=right q=[-0.442, -0.319, 0.084, -0.048, 1.9, 1.358, -1.5] grip_rad=4.76
-   [BRIDGE] arrete ; pire ecart publication : 6.6 ms
-   ```
+2. **Test dry-run `--case 7 --jusqua Above` depuis deux poses de départ différentes** :
+   - **Pose 1 (bras pendants `0.0`)** :
+     ```text
+     [BRIDGE] mode=DRY-RUN (AUCUN ENVOI) domain=1 iface=lo
+     [BRIDGE] pose mesuree depart : {15: 0.0, ..., 22: 0.0, 23: 0.0, 24: 0.0, 25: 0.0, 26: 0.0, 27: 0.0, 28: 0.0, 31: 0.0, 33: 5.2}
+     [BRIDGE] plan valide (2 etapes, side=right) :
+       - Clear    q=[-0.25, -0.58, 0.0, -0.85, 0.0, 0.3, 0.0] grip_rad=4.76
+       - Above    q=[-0.442, -0.319, 0.084, -0.048, 1.9, 1.358, -1.5] grip_rad=4.76
+     [BRIDGE] arrete ; pire ecart publication : 6.0 ms
+     ```
+   - **Pose 2 (hover coudes pliés `[0.08, -0.56, 0.0, -0.95, 0.0, 1.20, 0.0]`)** :
+     ```text
+     [BRIDGE] mode=DRY-RUN (AUCUN ENVOI) domain=1 iface=lo
+     [BRIDGE] pose mesuree depart : {15: 0.0, ..., 22: 0.08, 23: -0.56, 24: 0.0, 25: -0.95, 26: 0.0, 27: 1.2, 28: 0.0, 31: 0.0, 33: 5.2}
+     [BRIDGE] plan valide (2 etapes, side=right) :
+       - Clear    q=[-0.25, -0.58, 0.0, -0.85, 0.0, 0.3, 0.0] grip_rad=4.76
+       - Above    q=[-0.442, -0.319, 0.084, -0.048, 1.9, 1.358, -1.5] grip_rad=4.76
+     [BRIDGE] arrete ; pire ecart publication : 6.6 ms
+     ```
 
 ## Ce qui n'a PAS été testé
 

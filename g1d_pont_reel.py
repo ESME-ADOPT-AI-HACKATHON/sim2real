@@ -20,6 +20,7 @@ from ik_grasp_planner import (
     GripperTargets,
     compute_case_gripper_targets,
     solve_anti_twist_ik,
+    verify_trajectory_collision_free,
 )
 
 
@@ -195,6 +196,13 @@ class G1DRealBridge:
         with self._lock:
             return dict(self._published)
 
+    def measured_pose(self) -> dict[int, float]:
+        """Return the latest measured joint positions from rt/lowstate."""
+        with self._lock:
+            if self._state is None:
+                return dict(self._published)
+            return {mid: float(self._state.motor_state[mid].q) for mid in JOINT_LIMITS}
+
     def publish_loop(self) -> None:
         """Dedicated 250 Hz thread: rate-limit, clamp, check state freshness, and write LowCmd."""
         next_t: float = time.monotonic()
@@ -259,8 +267,8 @@ def _solve_case_poses(
     side: str,
     angle_mors: float,
     start_pose: dict[int, float],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Solve Above, Descend, and Lift IK poses and reject solutions exceeding tolerances."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, mujoco.MjModel, mujoco.MjData, tuple[int, ...]]:
+    """Solve Clear, Above, Descend, and Lift IK poses and reject solutions exceeding tolerances."""
     model: mujoco.MjModel = mujoco.MjModel.from_xml_path(str(xml_path))
     data: mujoco.MjData = mujoco.MjData(model)
     mujoco.mj_resetDataKeyframe(model, data, 0)
@@ -297,12 +305,13 @@ def _solve_case_poses(
     p0: np.ndarray = data.xpos[bid].copy()
     q_measured: np.ndarray = np.array([start_pose[m] for m in motors], dtype=float)
     sign_y: float = 1.0 if side == "right" else -1.0
+    q_clear: np.ndarray = np.array([-0.25, -0.58 * sign_y, 0.0, -0.85, 0.0, 0.30, 0.0], dtype=float)
     fwd_grasp: np.ndarray = np.array([0.42, 0.10 * sign_y, -0.90], dtype=float)
     fwd_lift: np.ndarray = np.array([0.48, 0.12 * sign_y, -0.87], dtype=float)
 
     q_above, ep_a, _, pen_a = solve_anti_twist_ik(
         model, data, site_id, side, q_idx, d_idx, lo, hi,
-        p0 + np.array([0.0, 0.0, 0.085]), fwd_grasp, q_measured, q_measured, angle_mors,
+        p0 + np.array([0.0, 0.0, 0.085]), fwd_grasp, q_clear, q_clear, angle_mors,
     )
     if ep_a > MAX_IK_POS_ERR_M or pen_a > MAX_IK_PEN_M:
         raise ValueError(
@@ -326,19 +335,21 @@ def _solve_case_poses(
         raise ValueError(
             f"IK failed on case {case_id} stage Lift: pos_err={ep_l * 1e3:.1f}mm, pen={pen_l * 1e3:.1f}mm"
         )
-    return q_measured, q_above, q_grasp, q_lift
+    return q_measured, q_clear, q_above, q_grasp, q_lift, model, data, q_idx
 
 
 def _build_case_stages(
     q_measured: np.ndarray,
+    q_clear: np.ndarray,
     q_above: np.ndarray,
     q_grasp: np.ndarray,
     q_lift: np.ndarray,
     grip: GripperTargets,
     jusqua: str | None = None,
 ) -> list[TrajectoryStage]:
-    """Build ordered grasp stages, optionally stopping after stage name `jusqua`."""
+    """Build ordered grasp stages with Clear entry/exit, optionally stopping after `jusqua`."""
     all_stages: list[TrajectoryStage] = [
+        TrajectoryStage("Clear", q_clear, grip.q_pre_open),
         TrajectoryStage("Above", q_above, grip.q_pre_open),
         TrajectoryStage("Descend", q_grasp, grip.q_pre_open),
         TrajectoryStage("Close", q_grasp, grip.q_close),
@@ -346,6 +357,7 @@ def _build_case_stages(
         TrajectoryStage("Lower", q_grasp, grip.q_close),
         TrajectoryStage("Release", q_grasp, grip.q_pre_open),
         TrajectoryStage("Retract", q_above, grip.q_pre_open),
+        TrajectoryStage("ClearReturn", q_clear, grip.q_pre_open),
         TrajectoryStage("Return", q_measured, 0.041),
     ]
     if jusqua is None:
@@ -365,16 +377,25 @@ def plan_case_trajectory(
     case_id: int,
     start_pose: dict[int, float],
     jusqua: str | None = None,
-) -> tuple[str, np.ndarray, list[TrajectoryStage]]:
-    """Plan and validate all waypoints for a tray case before any robot motion."""
+) -> tuple[str, np.ndarray, np.ndarray, list[TrajectoryStage]]:
+    """Plan, verify 20ms collision-free path including return, and return stages."""
     side, angle_mors, grip = _load_case_entry(cases_json, case_id)
-    q_measured, q_above, q_grasp, q_lift = _solve_case_poses(
+    q_measured, q_clear, q_above, q_grasp, q_lift, model, data, q_idx = _solve_case_poses(
         xml_path, case_id, side, angle_mors, start_pose
     )
     stages: list[TrajectoryStage] = _build_case_stages(
-        q_measured, q_above, q_grasp, q_lift, grip, jusqua=jusqua
+        q_measured, q_clear, q_above, q_grasp, q_lift, grip, jusqua=jusqua
     )
-    return side, q_above, stages
+    motors: tuple[int, ...] = RIGHT_ARM_MOTORS if side == "right" else LEFT_ARM_MOTORS
+    max_v: np.ndarray = np.array([MAX_VEL_RAD_S[m] for m in motors], dtype=float)
+    check_waypoints: list[tuple[str, np.ndarray]] = [(st.name, st.q_arm) for st in stages]
+    if jusqua is not None:
+        check_waypoints.append(("ClearReturn", q_clear))
+        check_waypoints.append(("Return", q_measured))
+    verify_trajectory_collision_free(
+        model, data, side, q_idx, check_waypoints, q_measured, max_v, dt_s=0.02, max_pen_m=MAX_IK_PEN_M
+    )
+    return side, q_clear, q_above, stages
 
 
 def wait_until_reached(
@@ -383,14 +404,41 @@ def wait_until_reached(
     desired: dict[int, float],
     timeout_s: float,
     tol_rad: float = 0.01,
+    stall_tol_rad: float = 0.25,
+    stall_timeout_s: float = 0.40,
 ) -> None:
-    """Wait until all targeted joints are within tol_rad or raise on timeout/thread death."""
+    """Wait until targeted joints reach target (and measured pose when active) or abort on stall."""
     deadline: float = time.monotonic() + timeout_s
+    stall_since: float | None = None
     while time.monotonic() < deadline:
         if not pub_thread.is_alive():
             raise RuntimeError("250 Hz publishing thread died unexpectedly")
         cur: dict[int, float] = bridge.published_pose()
-        if all(abs(cur[mid] - tgt) < tol_rad for mid, tgt in desired.items()):
+        pub_ok: bool = all(abs(cur[mid] - tgt) < tol_rad for mid, tgt in desired.items())
+        if not bridge.envoyer:
+            if pub_ok:
+                return
+            time.sleep(0.02)
+            continue
+
+        arm_ids: list[int] = [
+            mid for mid in desired if mid not in (LEFT_GRIPPER_MOTOR, RIGHT_GRIPPER_MOTOR)
+        ]
+        meas: dict[int, float] = bridge.measured_pose()
+        if arm_ids:
+            worst_follow_err: float = max(abs(cur[mid] - meas[mid]) for mid in arm_ids)
+            if worst_follow_err > stall_tol_rad:
+                if stall_since is None:
+                    stall_since = time.monotonic()
+                elif time.monotonic() - stall_since > stall_timeout_s:
+                    raise RuntimeError(
+                        f"Arm blocked: following error {worst_follow_err:.3f} rad > {stall_tol_rad:.2f} rad"
+                    )
+            else:
+                stall_since = None
+
+        meas_ok: bool = all(abs(meas[mid] - desired[mid]) < 0.06 for mid in arm_ids)
+        if pub_ok and meas_ok:
             return
         time.sleep(0.02)
     cur_end: dict[int, float] = bridge.published_pose()
@@ -434,10 +482,11 @@ def main() -> int:
     print(f"[BRIDGE] pose mesuree depart : { {k: round(v, 3) for k, v in start_pose.items()} }", flush=True)
 
     planned_side: str | None = None
+    q_clear_safe: np.ndarray | None = None
     q_above_safe: np.ndarray | None = None
     stages: list[TrajectoryStage] = []
     if cfg.case_id is not None:
-        planned_side, q_above_safe, stages = plan_case_trajectory(
+        planned_side, q_clear_safe, q_above_safe, stages = plan_case_trajectory(
             xml_path, cases_json, cfg.case_id, start_pose, jusqua=cfg.jusqua
         )
         print(f"[BRIDGE] plan valide ({len(stages)} etapes, side={planned_side}) :", flush=True)
@@ -474,6 +523,12 @@ def main() -> int:
             above_desired: dict[int, float] = bridge.set_arm_targets(planned_side, q_above_safe, 0.041)
             try:
                 wait_until_reached(bridge, pub_thread, above_desired, 4.0, tol_rad=0.02)
+            except (TimeoutError, RuntimeError):
+                pass
+        if planned_side is not None and q_clear_safe is not None and pub_thread.is_alive():
+            clear_desired: dict[int, float] = bridge.set_arm_targets(planned_side, q_clear_safe, 0.041)
+            try:
+                wait_until_reached(bridge, pub_thread, clear_desired, 4.0, tol_rad=0.02)
             except (TimeoutError, RuntimeError):
                 pass
         for mid, q0 in start_pose.items():

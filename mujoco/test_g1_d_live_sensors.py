@@ -503,14 +503,14 @@ class G1DLiveSensors:
                 [-0.48, -0.27 * sign_y, 0.37 * sign_y, -0.02, 0.16 * sign_y, 1.55, 0.23 * sign_y],
                 dtype=float,
             )
-            q_clear: np.ndarray = np.array([-0.40, -0.48 * sign_y, 0.15 * sign_y, -0.55, 0.0, 1.00, 0.0], dtype=float)
-            fwd_down: np.ndarray = np.array([0.25, 0.10 * sign_y, -0.96], dtype=float)
-            dz_above: float = max(0.115, 0.942 - float(p0[2]))
+            q_clear: np.ndarray = np.array([-0.25, -0.58 * sign_y, 0.0, -0.85, 0.0, 0.30, 0.0], dtype=float)
+            fwd_down: np.ndarray = np.array([0.42, 0.10 * sign_y, -0.90], dtype=float)
+            fwd_lift: np.ndarray = np.array([0.48, 0.12 * sign_y, -0.87], dtype=float)
             q_above: np.ndarray = self._solve_ik_unlocked(
                 side,
-                p0 + np.array([0.0, 0.0, dz_above]),
+                p0 + np.array([0.0, 0.0, 0.085]),
                 fwd_down,
-                seed,
+                q_clear,
                 angle_mors_deg=angle_mors_deg,
             )
             q_grasp: np.ndarray = self._solve_ik_unlocked(
@@ -523,8 +523,8 @@ class G1DLiveSensors:
             )
             q_lift: np.ndarray = self._solve_ik_unlocked(
                 side,
-                p0 + np.array([0.05, -0.04 * sign_y, 0.220]),
-                np.array([0.65, 0.15 * sign_y, -0.74]),
+                p0 + np.array([0.03, -0.02 * sign_y, 0.105]),
+                fwd_lift,
                 q_grasp,
                 angle_mors_deg=angle_mors_deg,
                 single_seed=True,

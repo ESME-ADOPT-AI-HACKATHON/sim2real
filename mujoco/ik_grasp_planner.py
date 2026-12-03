@@ -52,7 +52,7 @@ class GripperSizingConfig:
     jaw_thickness_m: float = 0.029
     jaw_outer_offset_m: float = 0.0302
     wall_clearance_m: float = 0.001
-    pre_open_margin_m: float = 0.018
+    pre_open_margin_m: float = 0.025
     squeeze_margin_m: float = 0.042
     min_close_opening_m: float = 0.002
     max_slide_q_m: float = 0.041
@@ -174,7 +174,15 @@ def _arm_penetration_depth(model: mujoco.MjModel, data: mujoco.MjData, side: str
         if is_arm_1 == is_arm_2:
             continue
         other: str = n2 if is_arm_1 else n1
-        if "torso" in other or "head" in other or "left_" in other or "right_" in other:
+        if (
+            "torso" in other
+            or "head" in other
+            or "left_" in other
+            or "right_" in other
+            or "plateau" in other
+            or "plat_" in other
+            or "cell_" in other
+        ):
             total_pen += max(0.0, -float(con.dist))
     return total_pen
 
@@ -315,3 +323,41 @@ def solve_anti_twist_ik(
             best_pen = pen_m
 
     return best_q, best_ep, best_er, best_pen
+
+
+def verify_trajectory_collision_free(
+    model: mujoco.MjModel,
+    base_data: mujoco.MjData,
+    side: str,
+    q_idx: tuple[int, ...],
+    waypoints: list[tuple[str, np.ndarray]],
+    q_start: np.ndarray,
+    max_vel_rad_s: np.ndarray,
+    dt_s: float = 0.02,
+    max_pen_m: float = 0.002,
+) -> float:
+    """Simulate rate-limited path every dt_s and raise ValueError on any collision > max_pen_m."""
+    dk: mujoco.MjData = mujoco.MjData(model)
+    q_cur: np.ndarray = np.asarray(q_start, dtype=float).copy()
+    max_step: np.ndarray = np.asarray(max_vel_rad_s, dtype=float) * dt_s
+    worst_pen: float = 0.0
+
+    for stage_name, q_tgt in waypoints:
+        tgt: np.ndarray = np.asarray(q_tgt, dtype=float)
+        for step_idx in range(600):
+            dq: np.ndarray = np.clip(tgt - q_cur, -max_step, max_step)
+            q_cur = q_cur + dq
+            dk.qpos[:] = base_data.qpos[:]
+            for i, qi in enumerate(q_idx):
+                dk.qpos[qi] = float(q_cur[i])
+            mujoco.mj_forward(model, dk)
+            pen_m: float = _arm_penetration_depth(model, dk, side)
+            worst_pen = max(worst_pen, pen_m)
+            if pen_m > max_pen_m:
+                raise ValueError(
+                    f"Path collision during stage '{stage_name}' at t={step_idx * dt_s:.2f}s: "
+                    f"penetration={pen_m * 1e3:.1f}mm > {max_pen_m * 1e3:.1f}mm"
+                )
+            if float(np.max(np.abs(tgt - q_cur))) < 1e-4:
+                break
+    return worst_pen

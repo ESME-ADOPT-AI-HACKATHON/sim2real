@@ -76,6 +76,32 @@ class TestPontReelSafety(unittest.TestCase):
         t_pub.join(timeout=1.0)
         self.assertAlmostEqual(bridge.published_pose()[26], 0.25, places=6)
 
+    def test_blocked_arm_raises_runtime_error(self) -> None:
+        from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowState_
+
+        bridge: pont.G1DRealBridge = pont.G1DRealBridge("lo", domain_id=1, envoyer=True)
+        ls_msg = unitree_hg_msg_dds__LowState_()
+        with bridge._lock:
+            bridge._state = ls_msg
+            bridge._t_state = time.monotonic()
+            bridge._published = {mid: 0.50 for mid in pont.JOINT_LIMITS}
+            bridge._targets = {mid: 0.50 for mid in pont.JOINT_LIMITS}
+        t_pub: threading.Thread = threading.Thread(target=bridge.publish_loop, daemon=True)
+        t_pub.start()
+        try:
+            with self.assertRaises(RuntimeError):
+                pont.wait_until_reached(
+                    bridge,
+                    t_pub,
+                    {22: 0.50},
+                    timeout_s=2.0,
+                    stall_tol_rad=0.25,
+                    stall_timeout_s=0.15,
+                )
+        finally:
+            bridge.stop()
+            t_pub.join(timeout=1.0)
+
 
 class TestPontAgainstMujocoLoopback(unittest.TestCase):
     """Run g1d_pont_reel.py --envoyer against a MuJoCo simulator reading rt/lowcmd."""
@@ -130,7 +156,7 @@ class TestPontAgainstMujocoLoopback(unittest.TestCase):
                 mujoco.mj_forward(model, data)
                 for idx, mid in enumerate(pont.RIGHT_ARM_MOTORS):
                     ls_msg.motor_state[mid].q = float(data.qpos[right_q_idx[idx]])
-                ls_msg.motor_state[pont.RIGHT_GRIPPER_MOTOR].q = 5.2
+                ls_msg.motor_state[pont.RIGHT_GRIPPER_MOTOR].q = last_cmd.get(pont.RIGHT_GRIPPER_MOTOR, 5.2)
                 pub_ls.Write(ls_msg)
                 time.sleep(0.01)
 
