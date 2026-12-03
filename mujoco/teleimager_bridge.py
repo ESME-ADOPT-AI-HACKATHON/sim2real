@@ -208,11 +208,9 @@ class TeleimagerBridge:
                 role = _match_camera_role(str(name))
                 if role is None:
                     continue
-                c_port: Optional[int] = (
-                    int(cam_cfg["color_zmq_port"])
-                    if cam_cfg.get("enable_color_zmq") and cam_cfg.get("color_zmq_port")
-                    else None
-                )
+                raw_c_port: Any = cam_cfg.get("color_zmq_port") or cam_cfg.get("zmq_port")
+                raw_c_en: bool = bool(cam_cfg.get("enable_color_zmq") or cam_cfg.get("enable_zmq"))
+                c_port: Optional[int] = int(raw_c_port) if raw_c_en and raw_c_port else None
                 d_port: Optional[int] = (
                     int(cam_cfg["depth_zmq_port"])
                     if cam_cfg.get("enable_depth_zmq") and cam_cfg.get("depth_zmq_port")
