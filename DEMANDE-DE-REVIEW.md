@@ -7,9 +7,9 @@
 
 ## Équipe
 
-- Nom de l'équipe : T.A.R.S.-Med (ESME)
-- Membres (nom et compte GitHub) : DehoveLeho (équipe ESME-ADOPT-AI-HACKATHON)
-- Contact pendant le hackathon (Discord) : à compléter avant envoi du mail
+- Nom de l'équipe : ESME
+- Membres (nom et compte GitHub) : équipe ESME (https://github.com/ESME-ADOPT-AI-HACKATHON)
+- Contact pendant le hackathon (Discord) : @ptitelimace
 
 ## Rendu
 
