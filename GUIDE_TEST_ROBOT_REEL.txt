@@ -25,7 +25,7 @@ ETAPE 1 : SECURITE PHYSIQUE AVANT BRANCHEMENT
 1. Verifier que le robot est suspendu/securise sur son portique ou solidement
    stabilise, avec le bouton d'arret d'urgence (E-STOP) physique a portee de main.
 2. Verifier qu'aucun obstacle n'est dans la zone de debattement des bras et que
-   le plateau 9 cases + les sangles du harnais sont correctement fixes.
+   le plateau 9 cases est correctement fixe.
 3. Brancher le cable RJ45 entre le port Ethernet du PC (enp2s0) et le port
    Ethernet du G1-D (ou son switch embarque).
 
@@ -141,5 +141,5 @@ CHECKLIST DE VALIDATION FINALE SUR ROBOT REEL
 [ ] Jumeau MuJoCo aligne avec les vrais bras du robot
 [ ] Armement [K] sans a-coup brutal
 [ ] Pince [G] repond correctement
-[ ] Sequence [P] (case 7) evite les sangles orange et saisit l'objet proprement
+[ ] Sequence [P] (case 7) saisit l'objet proprement sans torsion du poignet
 ================================================================================
