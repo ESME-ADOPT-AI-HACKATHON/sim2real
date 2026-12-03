@@ -27,7 +27,7 @@ Stack **Sim2Real** complète pour l'humanoïde sur roues **Unitree G1-D** équip
 - **Deux modes CycloneDDS** :
   - **Mode `SIM2SIM` (par défaut)** : MuJoCo publie `rt/lowstate`, `rt/dex1/{left,right}/state` et `rt/tars/vision_detections` et écoute `rt/arm_sdk`, `rt/lowcmd`, `rt/dex1/*/cmd` et `rt/tars/grasp_cmd` (ex. `test_g1_d_arms.py --mode real --iface lo`).
   - **Mode `--mirror-real` (`Sim -> Real` sur G1-D réel via RJ45)** : MuJoCo **n'émet jamais sur `rt/lowstate`**. Il **écoute** le vrai robot (`rt/lowstate`, `rt/dex1/{left,right}/state`, IMU R/P/Y, défauts moteurs et nuages LiDAR **`PointCloud2_`** sur `rt/utlidar/cloud`, `rt/utlidar/cloud_deskewed`, `rt/livox/lidar`) et, **uniquement une fois armé (`ARM REAL (K)`)**, envoie les mouvements simulés en **`rt/arm_sdk` (`LowCmd_` + `CRC`)** et **`rt/dex1/{left,right}/cmd` (`HandCmd_`)** avec rampe douce (`weight 0 -> 1`), limitation de vitesse (`0.70 rad/s` bras / `1.60 rad/s` poignet) et désarmement automatique en cas de perte d'état (`>0.45 s`).
-  - **Caméra réelle optionnelle (`--real-cam 0` ou `--real-cam rs`)** : envoie le flux réel USB/V4L2 ou Intel RealSense directement dans `visual-recognition` (`YOLO26 + tracking.py`), avec repli automatique sur les caméras MuJoCo si indisponible.
+  - **Caméras réelles tête + poignets (`--teleimager-host` / `--real-cam` / `--real-wrist-l` / `--real-wrist-r`)** : support natif du serveur vidéo Unitree [`teleimager`](https://github.com/unitreerobotics/teleimager) via ZeroMQ (`60000` config + `55555..55557` JPEG + `56001..56003` depth `zstd`, découpage stéréo binoculaire automatique pour `StereoSGBM`), ainsi que des webcams/RealSense/RTSP locales (`cv2.VideoCapture` / `pyrealsense2`), avec repli automatique sur MuJoCo.
 
 ---
 
@@ -42,6 +42,7 @@ Stack **Sim2Real** complète pour l'humanoïde sur roues **Unitree G1-D** équip
   - `build_plateau9_scene.py` : régénère `unitree_G1_D_plateau.xml` depuis `config/cases_plateau9.json`.
   - `build_lab_scene.py` : génère `unitree_G1_D_lab.xml` depuis `unitree_G1_D_plateau.xml`.
   - `dds_bridge.py` : pont **CycloneDDS** (`unitree_hg` + topics vision/saisie T.A.R.S.) entre MuJoCo et tout nœud externe.
+  - `teleimager_bridge.py` : client **ZeroMQ** compatible Unitree [`teleimager`](https://github.com/unitreerobotics/teleimager) (`head_camera`, `left_wrist_camera`, `right_wrist_camera`, stéréo binoculaire + depth `zstd`).
   - `visual_recognition_adapter.py` : pont direct vers [`ESME-ADOPT-AI-HACKATHON/visual-recognition`](https://github.com/ESME-ADOPT-AI-HACKATHON/visual-recognition) (`tracking.py` + `YOLO26n-seg`).
   - `test_g1_d_live_sensors.py` : cockpit temps réel (6 flux live + panneau **Feedback Temps Réel** + **CycloneDDS** + **préhension physique IK** + enregistrement `.mp4`).
   - `test_g1_d_vision.py` : calibration et benchmark `StereoSGBM` + caméras poignets (`--vue` pour viewer 3D MuJoCo).
@@ -124,6 +125,8 @@ env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 python3 mujoco/test_g1_d_vision.py -
 
 ![Cockpit Sim -> Real mirror temps réel](docs/g1_d_mirror_real_sequence.png)
 
+![Cockpit TeleImager tête + poignets + LiDAR réel](docs/g1_d_teleimager_mirror.png)
+
 Configurer l'interface Ethernet (exemple `enp2s0`) en IP statique sur le sous-réseau Unitree `192.168.123.x/24` :
 
 ```bash
@@ -133,13 +136,13 @@ nmcli con up unitree-g1d
 # 1) Vérifier la connexion en lecture seule (rt/lowstate + LiDAR) :
 .venv/bin/python mujoco/test_g1_d_arms.py --mode probe --iface enp2s0
 
-# 2) Lancer le cockpit en miroir Sim -> Real (démarre DÉSARMÉ weight=0, appuyer sur K pour armer les bras) :
+# 2) Lancer le cockpit en miroir Sim -> Real + caméras tête & poignets via TeleImager (192.168.123.164) :
 env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 .venv/bin/python mujoco/test_g1_d_live_sensors.py \
-  --mirror-real --iface enp2s0 --domain 0 --yolo
+  --mirror-real --iface enp2s0 --teleimager-host 192.168.123.164 --domain 0 --yolo
 
-# Optionnel : brancher aussi une webcam USB (/dev/video0 -> --real-cam 0) ou RealSense (--real-cam rs) :
+# Variante avec flux locaux USB / RealSense / RTSP :
 env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 .venv/bin/python mujoco/test_g1_d_live_sensors.py \
-  --mirror-real --iface enp2s0 --real-cam 0 --yolo
+  --mirror-real --iface enp2s0 --real-cam 0 --real-wrist-l 2 --real-wrist-r 4 --yolo
 
 # Alternative CLI sécurisée bras seul :
 .venv/bin/python mujoco/test_g1_d_arms.py --mode real --iface enp2s0 --channel arm_sdk --arm right --motion lower

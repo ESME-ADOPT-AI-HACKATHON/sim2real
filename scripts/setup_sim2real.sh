@@ -10,11 +10,11 @@ if command -v uv >/dev/null 2>&1; then
     uv venv "$VENV_DIR" --python 3.10
     uv pip install --python "$VENV_DIR/bin/python" --index-strategy unsafe-best-match \
         --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
-        cyclonedds==0.10.2 mujoco opencv-python scipy matplotlib pyzmq \
+        cyclonedds==0.10.2 mujoco opencv-python scipy matplotlib pyzmq zstandard \
         torch==2.14.1 torchvision==0.29.2 ultralytics==8.4.225
     PY_BIN="$VENV_DIR/bin/python"
 else
-    python3 -m pip install --user --upgrade mujoco numpy scipy matplotlib opencv-python pyzmq cyclonedds==0.10.2
+    python3 -m pip install --user --upgrade mujoco numpy scipy matplotlib opencv-python pyzmq zstandard cyclonedds==0.10.2
     PY_BIN="python3"
 fi
 

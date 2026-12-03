@@ -16,6 +16,7 @@ if str(pathlib.Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from dds_bridge import DdsBridgeConfig, DdsSnapshotStats, G1DDdsBridge, RealRobotFeedback
+from teleimager_bridge import TeleimagerBridge, TeleimagerConfig, TeleimagerFrameSet
 from visual_recognition_adapter import TrackedTelemetry, VisualRecognitionBridge, VisualRecognitionConfig
 
 
@@ -40,6 +41,10 @@ class LiveSensorConfig:
     mirror_real: bool = False
     arm_on_start: bool = False
     real_cam_source: str = ""
+    real_wrist_l_source: str = ""
+    real_wrist_r_source: str = ""
+    teleimager_host: str = ""
+    teleimager_port: int = 60000
 
 
 class _RealCameraReader:
@@ -360,6 +365,16 @@ class G1DLiveSensors:
             name_to_case=name_map,
         )
         self._real_cam: _RealCameraReader = _RealCameraReader(cfg.real_cam_source, cfg.tile_w, cfg.tile_h)
+        self._real_wrist_l: _RealCameraReader = _RealCameraReader(cfg.real_wrist_l_source, cfg.tile_w, cfg.tile_h)
+        self._real_wrist_r: _RealCameraReader = _RealCameraReader(cfg.real_wrist_r_source, cfg.tile_w, cfg.tile_h)
+        self._teleimager: TeleimagerBridge = TeleimagerBridge(
+            TeleimagerConfig(
+                host=cfg.teleimager_host,
+                config_port=cfg.teleimager_port,
+                tile_w=cfg.tile_w,
+                tile_h=cfg.tile_h,
+            )
+        )
         self._cmd_q_l: np.ndarray = np.array(ARM_PRESETS[1][0], dtype=float)
         self._cmd_q_r: np.ndarray = np.array(ARM_PRESETS[1][1], dtype=float)
         self._cmd_grip_l: float = 0.041
@@ -686,9 +701,21 @@ class G1DLiveSensors:
         fy: float = 0.5 * float(self._cfg.tile_h) / math.tan(0.5 * math.radians(fovy_deg))
 
         real_rgb, real_depth = self._real_cam.read()
-        using_real_cam: bool = real_rgb is not None
-        det_rgb_in: np.ndarray = real_rgb if real_rgb is not None else rgb_torso_l
-        det_depth_in: np.ndarray = real_depth if real_depth is not None else depth_torso
+        real_wl_rgb, real_wl_depth = self._real_wrist_l.read()
+        real_wr_rgb, real_wr_depth = self._real_wrist_r.read()
+        tm_frames: TeleimagerFrameSet = self._teleimager.read_frames()
+
+        head_rgb_override: Optional[np.ndarray] = real_rgb if real_rgb is not None else tm_frames.head_rgb
+        head_depth_override: Optional[np.ndarray] = real_depth if real_depth is not None else tm_frames.head_depth_m
+        using_real_head: bool = head_rgb_override is not None
+        det_rgb_in: np.ndarray = head_rgb_override if head_rgb_override is not None else rgb_torso_l
+        det_depth_in: np.ndarray = head_depth_override if head_depth_override is not None else depth_torso
+        has_real_stereo: bool = (real_rgb is None) and (tm_frames.head_rgb is not None) and (tm_frames.head_right_rgb is not None)
+        stereo_r_in: np.ndarray = tm_frames.head_right_rgb if has_real_stereo and tm_frames.head_right_rgb is not None else rgb_torso_r
+        use_sgbm_now: bool = (ctrl_state.use_sgbm_stereo and (not using_real_head or has_real_stereo)) or (
+            has_real_stereo and head_depth_override is None
+        )
+
         det_rgb, detected_cnt, vision_world = self._annotate_tray_rgb(
             det_rgb_in,
             det_depth_in,
@@ -697,23 +724,45 @@ class G1DLiveSensors:
             torso_pos,
             torso_rot,
             fy,
-            use_sim_seeds=not using_real_cam,
+            use_sim_seeds=not using_real_head,
         )
-        if vision_world and not using_real_cam:
+        if vision_world and not using_real_head:
             self._last_vision_world.update(vision_world)
 
         stereo_heat, min_stereo_m = self._render_stereo_proximity_heatmap(
             det_rgb_in,
-            rgb_torso_r,
+            stereo_r_in,
             det_depth_in,
             fy,
-            ctrl_state.use_sgbm_stereo and not using_real_cam,
+            use_sgbm_now,
         )
-        wrist_l_hud, wrist_l_cm = self._annotate_wrist(rgb_wrist_l, depth_wrist_l, "Left Wrist Dex1")
-        wrist_r_hud, wrist_r_cm = self._annotate_wrist(rgb_wrist_r, depth_wrist_r, "Right Wrist Dex1")
+
+        wl_rgb_override: Optional[np.ndarray] = real_wl_rgb if real_wl_rgb is not None else tm_frames.wrist_l_rgb
+        wl_depth_override: Optional[np.ndarray] = real_wl_depth if real_wl_depth is not None else tm_frames.wrist_l_depth_m
+        using_real_wl: bool = wl_rgb_override is not None
+        wl_rgb_in: np.ndarray = wl_rgb_override if wl_rgb_override is not None else rgb_wrist_l
+        wl_depth_in: Optional[np.ndarray] = wl_depth_override if using_real_wl else depth_wrist_l
+
+        wr_rgb_override: Optional[np.ndarray] = real_wr_rgb if real_wr_rgb is not None else tm_frames.wrist_r_rgb
+        wr_depth_override: Optional[np.ndarray] = real_wr_depth if real_wr_depth is not None else tm_frames.wrist_r_depth_m
+        using_real_wr: bool = wr_rgb_override is not None
+        wr_rgb_in: np.ndarray = wr_rgb_override if wr_rgb_override is not None else rgb_wrist_r
+        wr_depth_in: Optional[np.ndarray] = wr_depth_override if using_real_wr else depth_wrist_r
+
+        wrist_l_hud, wrist_l_cm = self._annotate_wrist(wl_rgb_in, wl_depth_in, "Left Wrist Dex1", is_real=using_real_wl)
+        wrist_r_hud, wrist_r_cm = self._annotate_wrist(wr_rgb_in, wr_depth_in, "Right Wrist Dex1", is_real=using_real_wr)
         lidar_hud, min_lidar_m, min_lidar_deg, agv_min_m, lidar_source = self._render_lidar_heatmap(
             ray_dists, ray_geoms, depth_agv, real_fb
         )
+
+        cam_parts: List[str] = []
+        if using_real_head:
+            cam_parts.append("H")
+        if using_real_wl:
+            cam_parts.append("WL")
+        if using_real_wr:
+            cam_parts.append("WR")
+        cam_source_tag: str = f"REAL({'+'.join(cam_parts)})" if cam_parts else "MUJOCO"
 
         vis_tag: str = "Team YOLO+ORB" if self._team_vision.yolo_active else "Team tracking.py"
         dds_stats: DdsSnapshotStats = self._dds.stats()
@@ -725,7 +774,9 @@ class G1DLiveSensors:
                 "fps": round(self._fps_ema, 1),
                 "mirror_real": self._cfg.mirror_real,
                 "armed": real_fb.armed,
-                "cam_source": "real" if using_real_cam else "mujoco",
+                "cam_source": cam_source_tag,
+                "wrist_l_source": "real" if using_real_wl else "mujoco",
+                "wrist_r_source": "real" if using_real_wr else "mujoco",
                 "lidar_source": lidar_source,
                 "lidar_min_m": round(min_lidar_m, 3),
                 "lidar_min_deg": round(min_lidar_deg, 1),
@@ -751,8 +802,8 @@ class G1DLiveSensors:
             else ARM_PRESETS[ctrl_state.arm_preset][2]
         )
         overview_hud: np.ndarray = self._label_tile(rgb_overview, f"3D G1-D | {phase_label}")
-        if using_real_cam:
-            det_hud: np.ndarray = self._label_tile(det_rgb, f"RealCam [{vis_tag}] | {detected_cnt}", (25, 65, 38))
+        if using_real_head:
+            det_hud: np.ndarray = self._label_tile(det_rgb, f"RealHead [{vis_tag}] | {detected_cnt}", (25, 65, 38))
         else:
             det_hud = self._label_tile(det_rgb, f"Torso [{vis_tag}] | {detected_cnt}/9")
 
@@ -784,11 +835,13 @@ class G1DLiveSensors:
             "dds_rx_ls": float(dds_stats.rx_lowstate),
             "dds_rx_ld": float(dds_stats.rx_lidar),
             "dds_armed": 1.0 if real_fb.armed else 0.0,
-            "using_real_cam": 1.0 if using_real_cam else 0.0,
+            "using_real_cam": 1.0 if (using_real_head or using_real_wl or using_real_wr) else 0.0,
+            "using_real_wl": 1.0 if using_real_wl else 0.0,
+            "using_real_wr": 1.0 if using_real_wr else 0.0,
             "using_real_lidar": 1.0 if lidar_source == "real" else 0.0,
         }
         panel: np.ndarray = self._render_telemetry_panel(
-            ctrl_state, metrics, vis_tag, dds_stats, real_fb, lidar_source, using_real_cam
+            ctrl_state, metrics, vis_tag, dds_stats, real_fb, lidar_source, cam_source_tag
         )
         grid: np.ndarray = np.hstack([cam_grid, panel])
         return grid, metrics
@@ -801,7 +854,7 @@ class G1DLiveSensors:
         dds_stats: DdsSnapshotStats,
         real_fb: RealRobotFeedback,
         lidar_source: str,
-        using_real_cam: bool,
+        cam_source_tag: str,
     ) -> np.ndarray:
         panel_h: int = self._cfg.tile_h * 2
         panel_w: int = self._cfg.panel_w
@@ -865,10 +918,13 @@ class G1DLiveSensors:
             1,
             cv2.LINE_AA,
         )
-        wr_col: Tuple[int, int, int] = (70, 100, 255) if min(wl_cm, wr_cm) < 22.0 else (200, 220, 230)
+        valid_wrist: List[float] = [v for v in (wl_cm, wr_cm) if v >= 0.0]
+        wr_col: Tuple[int, int, int] = (70, 100, 255) if (valid_wrist and min(valid_wrist) < 22.0) else (200, 220, 230)
+        wl_str: str = f"{wl_cm:5.1f}" if wl_cm >= 0.0 else " RGB "
+        wr_str: str = f"{wr_cm:5.1f}" if wr_cm >= 0.0 else " RGB "
         cv2.putText(
             bgr,
-            f"Poignet L/R: {wl_cm:5.1f} / {wr_cm:5.1f} cm | AGV:{metrics['agv_min_m']:.2f}m",
+            f"Poignet L/R: {wl_str} / {wr_str} cm | AGV:{metrics['agv_min_m']:.2f}m",
             (8, 117),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.34,
@@ -906,7 +962,7 @@ class G1DLiveSensors:
                 col: Tuple[int, int, int] = (140, 140, 145)
                 src_s: str = "--"
                 ang_s: str = "--"
-                xyz_s: str = "(real/attente)" if using_real_cam else "(attente)"
+                xyz_s: str = "(real/attente)" if cam_source_tag != "MUJOCO" else "(attente)"
             else:
                 src_s = t.src[:5]
                 ang_s = f"{t.angle_deg:+.0f}d" if t.angle_deg is not None else "--"
@@ -927,7 +983,7 @@ class G1DLiveSensors:
             cv2.putText(bgr, xyz_s, (198, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.33, col, 1, cv2.LINE_AA)
 
         cv2.line(bgr, (6, 386), (panel_w - 6, 386), (75, 65, 55), 1)
-        cam_tag: str = "REAL" if using_real_cam else "MUJOCO"
+        cam_tag: str = cam_source_tag
         ld_tag: str = real_fb.lidar_topic.split("/")[-1] if real_fb.has_real_lidar else "sim_ray"
         if self._cfg.mirror_real:
             if real_fb.has_lowstate:
@@ -1165,23 +1221,36 @@ class G1DLiveSensors:
         cv2.putText(out, "LOIN (1.6m)", (w - 86, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (180, 190, 255), 1, cv2.LINE_AA)
         return out, min_d
 
-    def _annotate_wrist(self, rgb: np.ndarray, depth_m: np.ndarray, title: str) -> Tuple[np.ndarray, float]:
-        h, w = depth_m.shape
+    def _annotate_wrist(
+        self,
+        rgb: np.ndarray,
+        depth_m: Optional[np.ndarray],
+        title: str,
+        is_real: bool = False,
+    ) -> Tuple[np.ndarray, float]:
+        h, w = rgb.shape[:2]
         cy: int = h // 2
         cx: int = w // 2
-        patch: np.ndarray = depth_m[cy - 10:cy + 10, cx - 10:cx + 10]
-        dist_cm: float = float(np.median(patch) * 100.0)
-
-        inv_prox: np.ndarray = np.clip((0.70 - np.clip(depth_m, 0.06, 0.70)) / 0.64, 0.0, 1.0)
-        heat_bgr: np.ndarray = cv2.applyColorMap((inv_prox * 255.0).astype(np.uint8), cv2.COLORMAP_TURBO)
-        heat_rgb: np.ndarray = cv2.cvtColor(heat_bgr, cv2.COLOR_BGR2RGB)
-        blend: np.ndarray = cv2.addWeighted(rgb, 0.76, heat_rgb, 0.24, 0.0)
+        if depth_m is not None:
+            patch: np.ndarray = depth_m[cy - 10:cy + 10, cx - 10:cx + 10]
+            valid_p: np.ndarray = patch[patch > 0.02]
+            dist_cm: float = float(np.median(valid_p) * 100.0) if valid_p.size > 0 else 99.9
+            inv_prox: np.ndarray = np.clip((0.70 - np.clip(depth_m, 0.06, 0.70)) / 0.64, 0.0, 1.0)
+            heat_bgr: np.ndarray = cv2.applyColorMap((inv_prox * 255.0).astype(np.uint8), cv2.COLORMAP_TURBO)
+            heat_rgb: np.ndarray = cv2.cvtColor(heat_bgr, cv2.COLOR_BGR2RGB)
+            blend: np.ndarray = cv2.addWeighted(rgb, 0.76, heat_rgb, 0.24, 0.0)
+            hdr: str = f"{'REAL ' if is_real else ''}{title} | Cible={dist_cm:.1f}cm"
+            badge_col: Tuple[int, int, int] = (170, 35, 35) if dist_cm < 18.0 else (25, 65, 38) if is_real else (20, 26, 36)
+        else:
+            dist_cm = -1.0
+            blend = rgb.copy()
+            hdr = f"REAL {title} | LIVE RGB"
+            badge_col = (25, 65, 38)
 
         cv2.circle(blend, (cx, cy), 14, (80, 255, 130), 1)
         cv2.line(blend, (cx - 18, cy), (cx + 18, cy), (80, 255, 130), 1)
         cv2.line(blend, (cx, cy - 18), (cx, cy + 18), (80, 255, 130), 1)
-        badge_col: Tuple[int, int, int] = (170, 35, 35) if dist_cm < 18.0 else (20, 26, 36)
-        return self._label_tile(blend, f"{title} | Cible={dist_cm:.1f}cm", badge_col), dist_cm
+        return self._label_tile(blend, hdr, badge_col), dist_cm
 
     def _render_lidar_heatmap(
         self,
@@ -1298,6 +1367,9 @@ class G1DLiveSensors:
         return out, min_lidar_m, min_az_deg, agv_min_m, lidar_src
 
     def close(self) -> None:
+        self._teleimager.close()
+        self._real_wrist_l.close()
+        self._real_wrist_r.close()
         self._real_cam.close()
         self._dds.close()
         with self._lock:
@@ -1331,6 +1403,8 @@ def run_demo_grasp_video(
         grid0, m0 = sim.step_and_capture(state)
         z_start: float = m0["obj_z_m"]
         real_lidar_seen: bool = bool(m0.get("using_real_lidar", 0.0))
+        real_wl_seen: bool = bool(m0.get("using_real_wl", 0.0))
+        real_wr_seen: bool = bool(m0.get("using_real_wr", 0.0))
         h, w, _ = grid0.shape
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(str(mp4_path), fourcc, 24.0, (w, h))
@@ -1342,6 +1416,8 @@ def run_demo_grasp_video(
             grid, metrics = sim.step_and_capture(state)
             max_z = max(max_z, metrics["obj_z_m"])
             real_lidar_seen = real_lidar_seen or bool(metrics.get("using_real_lidar", 0.0))
+            real_wl_seen = real_wl_seen or bool(metrics.get("using_real_wl", 0.0))
+            real_wr_seen = real_wr_seen or bool(metrics.get("using_real_wr", 0.0))
             writer.write(cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
             if state.grasp_stage in ("2:Above", "4:Close Dex1", "5:Lift +20cm", "8:Release"):
                 stage_snaps[state.grasp_stage] = grid.copy()
@@ -1361,6 +1437,7 @@ def run_demo_grasp_video(
             f"dds_tx={dds_st.tx_lowstate} dds_tx_cmd={dds_st.tx_arm_cmd} "
             f"rx_ls={dds_st.rx_lowstate} rx_ld={dds_st.rx_lidar} "
             f"armed={dds_st.armed} real_lidar={real_lidar_seen} "
+            f"real_wl={real_wl_seen} real_wr={real_wr_seen} "
             f"mp4={mp4_path} sequence_png={seq_png_path}"
         )
         return 0 if delta_cm >= 12.0 else 2
@@ -1375,6 +1452,8 @@ def run_snapshot(xml_path: pathlib.Path, out_path: pathlib.Path, cfg: LiveSensor
     state: LiveControlState = LiveControlState(mirror_arm_pending=cfg.arm_on_start)
     try:
         sim.reset(state)
+        if cfg.teleimager_host:
+            time.sleep(0.45)
         grid, metrics = sim.step_and_capture(state)
         cv2.imwrite(str(out_path), cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
         dds_st: DdsSnapshotStats = sim._dds.stats()
@@ -1382,6 +1461,7 @@ def run_snapshot(xml_path: pathlib.Path, out_path: pathlib.Path, cfg: LiveSensor
             f"LIVE_SENSORS_SNAPSHOT_OK vision={sim._team_vision.backend_label} detected={int(metrics['detected'])}/9 "
             f"dds={'ON' if dds_st.connected else 'OFF'} mirror={cfg.mirror_real} tx={dds_st.tx_lowstate} "
             f"rx_ls={dds_st.rx_lowstate} rx_ld={dds_st.rx_lidar} real_cam={bool(metrics['using_real_cam'])} "
+            f"real_wl={bool(metrics['using_real_wl'])} real_wr={bool(metrics['using_real_wr'])} "
             f"min_stereo={metrics['min_stereo_m']:.2f}m min_lidar={metrics['min_lidar_m']:.2f}m "
             f"agv_min={metrics['agv_min_m']:.2f}m out={out_path}"
         )
@@ -1623,6 +1703,10 @@ def main() -> int:
     mirror_real: bool = "--mirror-real" in sys.argv
     arm_now: bool = ("--arm-now" in sys.argv) and mirror_real
     real_cam_source: str = _parse_arg("--real-cam", "")
+    real_wrist_l_source: str = _parse_arg("--real-wrist-l", "")
+    real_wrist_r_source: str = _parse_arg("--real-wrist-r", "")
+    teleimager_host: str = _parse_arg("--teleimager-host", "")
+    teleimager_port: int = int(_parse_arg("--teleimager-port", "60000"))
     enable_yolo: Optional[bool] = True if "--yolo" in sys.argv else False if "--no-yolo" in sys.argv else None
 
     if mirror_real and dds_iface != "lo" and "--yes" not in sys.argv and "--snapshot" not in sys.argv:
@@ -1647,6 +1731,10 @@ def main() -> int:
         mirror_real=mirror_real,
         arm_on_start=arm_now,
         real_cam_source=real_cam_source,
+        real_wrist_l_source=real_wrist_l_source,
+        real_wrist_r_source=real_wrist_r_source,
+        teleimager_host=teleimager_host,
+        teleimager_port=teleimager_port,
     )
 
     if "--demo-grasp" in sys.argv:
