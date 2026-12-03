@@ -572,7 +572,13 @@ class G1DLiveSensors:
 
         left_q, right_q, _ = ARM_PRESETS.get(ctrl_state.arm_preset, ARM_PRESETS[1])
         ext_cmd = self._dds.read_external_arm_cmd()
-        if ext_cmd is not None and not ctrl_state.grasp_active:
+        real_fb_ctrl: RealRobotFeedback = self._dds.read_real_feedback()
+        if self._cfg.mirror_real and real_fb_ctrl.has_lowstate and not real_fb_ctrl.armed:
+            q_l_tgt = np.asarray(real_fb_ctrl.q_left, dtype=float)
+            q_r_tgt = np.asarray(real_fb_ctrl.q_right, dtype=float)
+            ext_gl = float(np.clip(real_fb_ctrl.dex1_l_mm * 0.001, 0.0, 0.041))
+            ext_gr = float(np.clip(real_fb_ctrl.dex1_r_mm * 0.001, 0.0, 0.041))
+        elif ext_cmd is not None and not ctrl_state.grasp_active:
             q_ext_l, q_ext_r, ext_w, ext_gl, ext_gr = ext_cmd
             q_l_tgt: np.ndarray = (1.0 - ext_w) * np.asarray(left_q, dtype=float) + ext_w * q_ext_l
             q_r_tgt: np.ndarray = (1.0 - ext_w) * np.asarray(right_q, dtype=float) + ext_w * q_ext_r
