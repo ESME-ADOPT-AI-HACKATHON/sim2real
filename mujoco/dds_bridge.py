@@ -30,7 +30,7 @@ LEFT_ROLL_LIMITS: Tuple[float, float] = (-1.5882, 2.2515)
 class DdsBridgeConfig:
     enabled: bool = True
     mirror_real: bool = False
-    domain_id: int = 0
+    domain_id: int = 1
     iface: str = "lo"
     cmd_timeout_s: float = 0.50
     state_stale_s: float = 0.45

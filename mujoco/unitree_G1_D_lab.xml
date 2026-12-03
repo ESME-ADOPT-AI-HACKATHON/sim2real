@@ -284,50 +284,50 @@
                     <geom name="plat_rim_left" type="box" pos="0.02175 0.21050 0.01100" size="0.16825 0.00300 0.01100" rgba="0.45 0.48 0.52 1" mass="0.0200" friction="0.8 0.005 0.0001" />
                     <geom name="plat_rim_right" type="box" pos="0.02175 -0.26150 0.01100" size="0.16825 0.00300 0.01100" rgba="0.45 0.48 0.52 1" mass="0.0200" friction="0.8 0.005 0.0001" />
                     <site name="comp_1" pos="-0.04150 -0.16600 0.004" size="0.008" rgba="0.100 0.780 0.900 1.000" />
-                    <geom name="cell_1_mark_0" type="box" pos="-0.01250 -0.16600 0.0005" size="0.00100 0.09250 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_1_mark_1" type="box" pos="-0.07050 -0.16600 0.0005" size="0.00100 0.09250 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_1_mark_2" type="box" pos="-0.04150 -0.07350 0.0005" size="0.02900 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_1_mark_3" type="box" pos="-0.04150 -0.25850 0.0005" size="0.02900 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
+                    <geom name="cell_1_wall_0" type="box" pos="-0.01250 -0.16600 0.01100" size="0.00100 0.09250 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_1_wall_1" type="box" pos="-0.07050 -0.16600 0.01100" size="0.00100 0.09250 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_1_wall_2" type="box" pos="-0.04150 -0.07350 0.01100" size="0.02900 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_1_wall_3" type="box" pos="-0.04150 -0.25850 0.01100" size="0.02900 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
                     <site name="comp_2" pos="-0.09900 -0.08650 0.004" size="0.008" rgba="0.940 0.940 0.960 1.000" />
-                    <geom name="cell_2_mark_0" type="box" pos="-0.05850 -0.08650 0.0005" size="0.00100 0.03500 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_2_mark_1" type="box" pos="-0.13950 -0.08650 0.0005" size="0.00100 0.03500 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_2_mark_2" type="box" pos="-0.09900 -0.05150 0.0005" size="0.04050 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_2_mark_3" type="box" pos="-0.09900 -0.12150 0.0005" size="0.04050 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
+                    <geom name="cell_2_wall_0" type="box" pos="-0.05850 -0.08650 0.01100" size="0.00100 0.03500 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_2_wall_1" type="box" pos="-0.13950 -0.08650 0.01100" size="0.00100 0.03500 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_2_wall_2" type="box" pos="-0.09900 -0.05150 0.01100" size="0.04050 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_2_wall_3" type="box" pos="-0.09900 -0.12150 0.01100" size="0.04050 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
                     <site name="comp_3" pos="-0.09900 0.00550 0.004" size="0.008" rgba="0.180 0.450 0.920 1.000" />
-                    <geom name="cell_3_mark_0" type="box" pos="-0.05750 0.00550 0.0005" size="0.00100 0.03500 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_3_mark_1" type="box" pos="-0.14050 0.00550 0.0005" size="0.00100 0.03500 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_3_mark_2" type="box" pos="-0.09900 0.04050 0.0005" size="0.04150 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_3_mark_3" type="box" pos="-0.09900 -0.02950 0.0005" size="0.04150 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
+                    <geom name="cell_3_wall_0" type="box" pos="-0.05750 0.00550 0.01100" size="0.00100 0.03500 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_3_wall_1" type="box" pos="-0.14050 0.00550 0.01100" size="0.00100 0.03500 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_3_wall_2" type="box" pos="-0.09900 0.04050 0.01100" size="0.04150 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_3_wall_3" type="box" pos="-0.09900 -0.02950 0.01100" size="0.04150 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
                     <site name="comp_4" pos="-0.05250 0.12600 0.004" size="0.008" rgba="0.880 0.220 0.200 1.000" />
-                    <geom name="cell_4_mark_0" type="box" pos="0.01650 0.12600 0.0005" size="0.00100 0.08150 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_4_mark_1" type="box" pos="-0.12150 0.12600 0.0005" size="0.00100 0.08150 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_4_mark_2" type="box" pos="-0.05250 0.20750 0.0005" size="0.06900 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_4_mark_3" type="box" pos="-0.05250 0.04450 0.0005" size="0.06900 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
+                    <geom name="cell_4_wall_0" type="box" pos="0.01650 0.12600 0.01100" size="0.00100 0.08150 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_4_wall_1" type="box" pos="-0.12150 0.12600 0.01100" size="0.00100 0.08150 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_4_wall_2" type="box" pos="-0.05250 0.20750 0.01100" size="0.06900 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_4_wall_3" type="box" pos="-0.05250 0.04450 0.01100" size="0.06900 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
                     <site name="comp_5" pos="0.00100 -0.07450 0.004" size="0.008" rgba="0.180 0.780 0.420 1.000" />
-                    <geom name="cell_5_mark_0" type="box" pos="0.05350 -0.07450 0.0005" size="0.00100 0.05000 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_5_mark_1" type="box" pos="-0.05150 -0.07450 0.0005" size="0.00100 0.05000 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_5_mark_2" type="box" pos="0.00100 -0.02450 0.0005" size="0.05250 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_5_mark_3" type="box" pos="0.00100 -0.12450 0.0005" size="0.05250 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
+                    <geom name="cell_5_wall_0" type="box" pos="0.05350 -0.07450 0.01100" size="0.00100 0.05000 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_5_wall_1" type="box" pos="-0.05150 -0.07450 0.01100" size="0.00100 0.05000 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_5_wall_2" type="box" pos="0.00100 -0.02450 0.01100" size="0.05250 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_5_wall_3" type="box" pos="0.00100 -0.12450 0.01100" size="0.05250 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
                     <site name="comp_6" pos="0.00100 0.01750 0.004" size="0.008" rgba="0.960 0.520 0.100 1.000" />
-                    <geom name="cell_6_mark_0" type="box" pos="0.03050 0.01750 0.0005" size="0.00100 0.05000 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_6_mark_1" type="box" pos="-0.02850 0.01750 0.0005" size="0.00100 0.05000 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_6_mark_2" type="box" pos="0.00100 0.06750 0.0005" size="0.02950 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_6_mark_3" type="box" pos="0.00100 -0.03250 0.0005" size="0.02950 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
+                    <geom name="cell_6_wall_0" type="box" pos="0.03050 0.01750 0.01100" size="0.00100 0.05000 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_6_wall_1" type="box" pos="-0.02850 0.01750 0.01100" size="0.00100 0.05000 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_6_wall_2" type="box" pos="0.00100 0.06750 0.01100" size="0.02950 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_6_wall_3" type="box" pos="0.00100 -0.03250 0.01100" size="0.02950 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
                     <site name="comp_7" pos="0.09750 -0.10850 0.004" size="0.008" rgba="0.940 0.820 0.120 1.000" />
-                    <geom name="cell_7_mark_0" type="box" pos="0.18400 -0.10850 0.0005" size="0.00100 0.03650 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_7_mark_1" type="box" pos="0.01100 -0.10850 0.0005" size="0.00100 0.03650 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_7_mark_2" type="box" pos="0.09750 -0.07200 0.0005" size="0.08650 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_7_mark_3" type="box" pos="0.09750 -0.14500 0.0005" size="0.08650 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
+                    <geom name="cell_7_wall_0" type="box" pos="0.18400 -0.10850 0.01100" size="0.00100 0.03650 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_7_wall_1" type="box" pos="0.01100 -0.10850 0.01100" size="0.00100 0.03650 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_7_wall_2" type="box" pos="0.09750 -0.07200 0.01100" size="0.08650 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_7_wall_3" type="box" pos="0.09750 -0.14500 0.01100" size="0.08650 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
                     <site name="comp_8" pos="0.09750 0.01650 0.004" size="0.008" rgba="0.680 0.280 0.850 1.000" />
-                    <geom name="cell_8_mark_0" type="box" pos="0.12600 0.01650 0.0005" size="0.00100 0.03650 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_8_mark_1" type="box" pos="0.06900 0.01650 0.0005" size="0.00100 0.03650 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_8_mark_2" type="box" pos="0.09750 0.05300 0.0005" size="0.02850 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_8_mark_3" type="box" pos="0.09750 -0.02000 0.0005" size="0.02850 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
+                    <geom name="cell_8_wall_0" type="box" pos="0.12600 0.01650 0.01100" size="0.00100 0.03650 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_8_wall_1" type="box" pos="0.06900 0.01650 0.01100" size="0.00100 0.03650 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_8_wall_2" type="box" pos="0.09750 0.05300 0.01100" size="0.02850 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_8_wall_3" type="box" pos="0.09750 -0.02000 0.01100" size="0.02850 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
                     <site name="comp_9" pos="0.08650 0.12500 0.004" size="0.008" rgba="0.900 0.240 0.620 1.000" />
-                    <geom name="cell_9_mark_0" type="box" pos="0.15650 0.12500 0.0005" size="0.00100 0.04750 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_9_mark_1" type="box" pos="0.01650 0.12500 0.0005" size="0.00100 0.04750 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_9_mark_2" type="box" pos="0.08650 0.17250 0.0005" size="0.07000 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
-                    <geom name="cell_9_mark_3" type="box" pos="0.08650 0.07750 0.0005" size="0.07000 0.00100 0.0005" rgba="0.52 0.56 0.62 1" contype="0" conaffinity="0" density="0" />
+                    <geom name="cell_9_wall_0" type="box" pos="0.15650 0.12500 0.01100" size="0.00100 0.04750 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_9_wall_1" type="box" pos="0.01650 0.12500 0.01100" size="0.00100 0.04750 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_9_wall_2" type="box" pos="0.08650 0.17250 0.01100" size="0.07000 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
+                    <geom name="cell_9_wall_3" type="box" pos="0.08650 0.07750 0.01100" size="0.07000 0.00100 0.01100" rgba="0.52 0.56 0.62 1" mass="0.0050" friction="0.8 0.005 0.0001" />
                   </body>
                 </body>
                 <frame pos="0.058 0.0325 0.5205" quat="0.914909 0 0.403661 0">

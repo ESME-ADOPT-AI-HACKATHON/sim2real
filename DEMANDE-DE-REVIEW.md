@@ -7,20 +7,27 @@
 
 ## Équipe
 
-- Nom de l'équipe : ESME
-- Membres (nom et compte GitHub) : équipe ESME (https://github.com/ESME-ADOPT-AI-HACKATHON)
-- Contact pendant le hackathon (Discord) : @ptitelimace
+- Nom de l'équipe : ESME (T.A.R.S.-Med)
+- Membres (nom et compte GitHub) : DehoveLeho (`https://github.com/DehoveLeho`), organisation `ESME-ADOPT-AI-HACKATHON`
+- Contact pendant le hackathon (Discord) : `@ptitelimace`
 
 ## Rendu
 
 - Dépôt : `https://github.com/ESME-ADOPT-AI-HACKATHON/sim2real`
-- Tag de la version (`review-v1`, `review-v2`…) : `review-v1`
-- Commit (`git rev-parse HEAD`) : voir `git rev-parse review-v1`
-- Version précédente relue, et ce qui a changé depuis : Première soumission (`review-v1`).
+- Tag de la version (`review-v1`, `review-v2`…) : `review-v2`
+- Version précédente relue, et ce qui a changé depuis `review-v1` (`197214b`) :
+  - **🔴 1** : `GUIDE_TEST_ROBOT_REEL.txt` entièrement réécrit pour ne décrire que `g1d_pont_reel.py` (aucun SSH, IP fournie par les mentors, tous les autres programmes fermés pendant l'essai, séquence dry-run → `--jusqua Above` → case 7 entière).
+  - **Domaine DDS par défaut du cockpit de simulation** passé à `1` (`mujoco/dds_bridge.py:33`, `mujoco/test_g1_d_live_sensors.py:41,1833`).
+  - **🟠 1** : Source unique de butées `ARM_JOINT_LIMITS_BRIDGE` partagée entre l'IK et `JOINT_LIMITS` du pont ; `solve_anti_twist_ik` renvoie `(q, pos_err_m, rot_err_rad, pen_m)` et `plan_case_trajectory` refuse toute étape avec `pos_err > 10 mm` ou `pen > 2 mm`.
+  - **🟠 2** : Pré-ouverture strictement bornée à `ouverture_max` de la case ; orientation complète des mors (`angle_mors` via `_rotation_log`) commandée ; parois physiques des cases ajoutées dans `build_plateau9_scene.py` (`22 mm` avec `contype="1"`).
+  - **🟠 3** : Attente d'arrivée réelle `wait_until_reached` (`<= 0.01 rad`, avec échéance et vérification `pub_thread.is_alive()`) au lieu de `time.sleep(hold_s)`.
+  - **🟠 4** : Pont `g1d_pont_reel.py --envoyer` testé contre un simulateur MuJoCo lisant `rt/lowcmd` et publiant `rt/lowstate` (`tests/test_g1d_pont_reel.py`).
+  - **🟠 6** : Ajout de `--jusqua Above` ; `--listen` retiré de `g1d_pont_reel.py` pour l'essai.
+  - **🟡 1–9 & ⚪ Style** : `next_t = max(next_t + PERIOD_S, time.monotonic())`, plan affiché avant `input()`, remontée à `Above` avant retour dans `finally`, erreur explicite si corps `inst_{case_id}_*` manquant, annotations Python 3.10+, docstrings Google, découpage de `plan_case_trajectory`, tests unitaires de sécurité.
 
 ## Ce que fait le code sur le robot
 
-- En une phrase : Pont DDS 250 Hz sécurisé (`g1d_pont_reel.py`) qui lit `rt/lowstate`, calcule une trajectoire IK anti-twist + ouverture/fermeture Dex1 adaptée à la case du plateau (`ik_grasp_planner.py`), et publie les consignes bornées sur `rt/lowcmd` (dry-run par défaut).
+- En une phrase : Pont DDS 250 Hz sécurisé (`g1d_pont_reel.py`) qui lit `rt/lowstate`, calcule et valide une trajectoire IK 6-DDL anti-twist + ouverture/fermeture Dex1 bornée à la case (`ik_grasp_planner.py`), et publie sur `rt/lowcmd` (dry-run par défaut).
 - Organes commandés :
   - [x] poignets (moteurs `19..21` gauche, `26..28` droite)
   - [x] pinces (Dex1 `31` gauche, `33` droite, en `[0.0, 5.2]` rad)
@@ -29,8 +36,8 @@
   - [ ] colonne (non touchée)
   - [ ] châssis (non touché)
 - Messages DDS lus et publiés (`rt/lowstate`, `rt/lowcmd`…), et à quelle fréquence :
-  - Lus : `rt/lowstate` (`LowState_`, continu), optionnellement `rt/tars/grasp_cmd` (`String_`, déclenchement case 1..9).
-  - Publiés : `rt/lowcmd` (`LowCmd_`) à **250 Hz** (`PERIOD_S = 1.0 / 250.0`) dans un thread dédié, uniquement si `--envoyer` est passé.
+  - Lu : `rt/lowstate` (`LowState_`, continu).
+  - Publié : `rt/lowcmd` (`LowCmd_`) à **250 Hz** (`PERIOD_S = 1.0 / 250.0`) dans un thread dédié, uniquement si `--envoyer` est passé.
 - Vitesse maximale envoyée, par articulation (rad/s) ou pour le châssis (m/s) :
   - Épaules et coudes (`15..18`, `22..25`) : `0.7 rad/s`
   - Poignets (`19..21`, `26..28`) : `1.0 rad/s`
@@ -41,77 +48,75 @@
 
 - Commande exacte en **dry-run** (lit le robot, calcule, affiche, ne publie rien) :
   ```bash
-  .venv/bin/python g1d_pont_reel.py --interface enp2s0 --domain 0 --case 7
+  .venv/bin/python g1d_pont_reel.py --interface enp2s0 --domain 0 --case 7 --jusqua Above
   ```
-- Commande exacte pour envoyer au robot :
+- Commande exacte pour envoyer au robot (étape `Above` seule, puis case 7 entière sans `--jusqua`) :
   ```bash
-  .venv/bin/python g1d_pont_reel.py --interface enp2s0 --domain 0 --case 7 --envoyer
+  .venv/bin/python g1d_pont_reel.py --interface enp2s0 --domain 0 --case 7 --jusqua Above --envoyer
   ```
-- Dépendances, versions figées (`requirements.txt` ou équivalent) : voir `requirements.txt` à la racine (`cyclonedds==0.10.2`, `mujoco==3.17.0`, `numpy==2.2.6`, `unitree-sdk2py==1.0.1`, etc.).
+- Dépendances, versions figées (`requirements.txt`) : `cyclonedds==0.10.2`, `mujoco==3.17.0`, `numpy==2.2.6`, `unitree-sdk2py==1.0.1`, etc.
 - Système testé (OS, version de Python) : Fedora Linux 44 (x86_64) + Python `3.10.22` (venv).
 
 ## Fichiers à relire
 
-Liste **exhaustive** des fichiers exécutés quand la commande ci-dessus tourne. Seuls ces fichiers-là sont relus.
+Liste **exhaustive** des fichiers exécutés quand la commande ci-dessus tourne :
 
 - `g1d_pont_reel.py`
 - `mujoco/ik_grasp_planner.py`
 - `config/cases_plateau9.json`
-- `mujoco/unitree_G1_D_plateau.xml` (modèle MuJoCo utilisé hors-ligne pour le calcul IK)
+- `mujoco/unitree_G1_D_plateau.xml`
+- `GUIDE_TEST_ROBOT_REEL.txt`
+- `tests/test_g1d_pont_reel.py` (suite de tests de sécurité)
 
 Hors périmètre (présents dans le dépôt, mais ne tournent pas au robot) :
 
-- `mujoco/test_g1_d_live_sensors.py`, `mujoco/dds_bridge.py`, `mujoco/teleimager_bridge.py`, `mujoco/visual_recognition_adapter.py`, `mujoco/voice_bridge.py` (cockpit de simulation / perception / voix)
+- `mujoco/test_g1_d_live_sensors.py`, `mujoco/dds_bridge.py`, `mujoco/teleimager_bridge.py`, `mujoco/visual_recognition_adapter.py`, `mujoco/voice_bridge.py`
 - `mujoco/build_plateau9_scene.py`, `mujoco/build_lab_scene.py`, `mujoco/test_g1_d_arms.py`
-- `GUIDE_TEST_ROBOT_REEL.txt`, `README.md`
+- `README.md`
 
 ## Sécurité : répondez à chaque ligne
 
-Pour chaque réponse, indiquez l'endroit du code au format `fichier:ligne`.
-
 | Question | Réponse et endroit dans le code |
 |---|---|
-| D'où part la toute première consigne envoyée ? (attendu : la pose **mesurée** lue sur `rt/lowstate`) | `arm_from_lowstate` attend `rt/lowstate` (timeout 3.0 s) puis recopie `state.motor_state[i].q` sur les 35 moteurs (`mode=1`, `kp/kd` via `motor_gains`), et initialise `_published` et `_targets` à cette pose mesurée (`g1d_pont_reel.py:157-180`). |
-| Comment les vitesses sont-elles bornées, et à combien ? | Dans `publish_loop`, chaque pas à 250 Hz est écrêté à `MAX_VEL_RAD_S[mid] * PERIOD_S` (`0.7 rad/s` épaules/coudes, `1.0 rad/s` poignets, `2.0 rad/s` pinces) (`g1d_pont_reel.py:60-77`, `g1d_pont_reel.py:221-225`). |
-| Comment les butées articulaires sont-elles respectées ? | Double bornage par `JOINT_LIMITS[mid]` (incluant `[0.0, 5.2]` rad pour les pinces `31`/`33`) dans `set_target` et dans `publish_loop` avant écriture (`g1d_pont_reel.py:41-58`, `g1d_pont_reel.py:182-186`, `g1d_pont_reel.py:223-225`). |
-| Que fait le robot si on appuie sur Ctrl-C ? | Le bloc `finally` remet `_targets` sur `start_pose` (pose mesurée au démarrage), attend jusqu'à 8.0 s que les consignes publiées reviennent à `< 0.01 rad` de `start_pose` à vitesse bornée, puis arrête le thread (`g1d_pont_reel.py:382-392`). |
-| Que fait le robot si votre capteur (Leap, caméra, manette…) se tait ? | Aucun nouvel appel à `set_arm_targets` : le thread 250 Hz continue à publier en maintenant la dernière cible sûre validée (ou `start_pose` en attente). |
-| Que fait le robot si `rt/lowstate` se tait ? | Si `age_s > LOWSTATE_STALE_S` (`0.5 s`), `publish_loop` remplace `targets` par `dict(self._published)` : le robot fige immédiatement sa pose courante sans saut (`g1d_pont_reel.py:23`, `g1d_pont_reel.py:212-219`). |
-| Le fil qui publie vers le robot est-il séparé du calcul ? À quelle cadence publie-t-il ? | Oui : `pub_thread` exécute `publish_loop` à **250 Hz** (`PERIOD_S = 1.0 / 250.0`) indépendamment du calcul IK du thread principal (`g1d_pont_reel.py:20-21`, `g1d_pont_reel.py:205-234`, `g1d_pont_reel.py:353-354`). |
-| Le dry-run est-il le comportement par défaut ? | Oui : `--envoyer` vaut `False` par défaut ; sans ce flag, `self._pub.Write(self._msg)` n'est jamais appelé (`g1d_pont_reel.py:323`, `g1d_pont_reel.py:228-229`). |
-| Que fait le script à la fin, avant de cesser de publier ? | Il ramène tous les moteurs pilotés vers `start_pose` à vitesse limitée (jusqu'à 8 s), puis appelle `bridge.stop()` et `pub_thread.join(timeout=1.0)` (`g1d_pont_reel.py:382-392`). |
+| D'où part la toute première consigne envoyée ? (attendu : la pose **mesurée** lue sur `rt/lowstate`) | `arm_from_lowstate` attend `rt/lowstate` (timeout 3.0 s), recopie `state.motor_state[i].q` sur les 35 moteurs (`mode=1`, `kp/kd` via `motor_gains`), et initialise `_published` et `_targets` à cette pose mesurée (`g1d_pont_reel.py:147-171`). |
+| Comment les vitesses sont-elles bornées, et à combien ? | Dans `publish_loop`, chaque pas à 250 Hz est écrêté à `MAX_VEL_RAD_S[mid] * PERIOD_S` (`0.7 rad/s` épaules/coudes, `1.0 rad/s` poignets, `2.0 rad/s` pinces) (`g1d_pont_reel.py:55-72`, `g1d_pont_reel.py:215-219`). |
+| Comment les butées articulaires sont-elles respectées ? | Source unique `ARM_JOINT_LIMITS_BRIDGE` utilisée à la fois dans `solve_anti_twist_ik` et dans `JOINT_LIMITS` du pont (`g1d_pont_reel.py:48-53`, `g1d_pont_reel.py:173-178`, `g1d_pont_reel.py:217-219`, `mujoco/ik_grasp_planner.py:10-30`). |
+| Que fait le robot si on appuie sur Ctrl-C ? | Le bloc `finally` remonte d'abord à `q_above_safe` (pour ne pas racler les parois), puis ramène tous les moteurs vers `start_pose` à vitesse bornée (timeout 8.0 s) avant d'arrêter le thread (`g1d_pont_reel.py:472-488`). |
+| Que fait le robot si votre capteur (Leap, caméra, manette…) se tait ? | Aucun capteur externe n'est requis pendant l'exécution d'une case : le pont maintient la pose courante si aucune nouvelle cible n'est posée. |
+| Que fait le robot si `rt/lowstate` se tait ? | Si `age_s > LOWSTATE_STALE_S` (`0.5 s`), `publish_loop` remplace `targets` par `dict(self._published)` : la pose est figée immédiatement (`g1d_pont_reel.py:28`, `g1d_pont_reel.py:206-214`). |
+| Le fil qui publie vers le robot est-il séparé du calcul ? À quelle cadence publie-t-il ? | Oui : `pub_thread` exécute `publish_loop` à **250 Hz** (`PERIOD_S = 1.0 / 250.0`) avec rattrapage sans rafale (`next_t = max(next_t + PERIOD_S, time.monotonic())`) (`g1d_pont_reel.py:198-228`, `g1d_pont_reel.py:451-452`). |
+| Le dry-run est-il le comportement par défaut ? | Oui : `--envoyer` vaut `False` par défaut ; sans ce flag, `self._pub.Write(self._msg)` n'est jamais appelé (`g1d_pont_reel.py:408`, `g1d_pont_reel.py:222-223`). |
+| Que fait le script à la fin, avant de cesser de publier ? | Remonte à `Above` si nécessaire, revient doucement à `start_pose`, appelle `bridge.stop()` et `pub_thread.join(timeout=1.0)` (`g1d_pont_reel.py:472-488`). |
 
 ## Ce qui a été testé
 
-1. **Test dry-run de `g1d_pont_reel.py` avec boucle `rt/lowstate` sur `lo` (domaine 1, case 7)** :
+1. **Suite de tests de sécurité + boucle `g1d_pont_reel.py --envoyer` contre simulateur MuJoCo DDS (`lo`, domaine 1)** :
    Commande :
-   `.venv/bin/python g1d_pont_reel.py --interface lo --domain 1 --case 7` (avec émetteur `rt/lowstate` simulé en parallèle)
-   Sortie observée (exit code `0`) :
+   `.venv/bin/python -m unittest -v tests/test_g1d_pont_reel.py`
+   Sortie observée (`exit code 0`) :
    ```text
-   [BRIDGE] mode=DRY-RUN (AUCUN ENVOI) domain=1 iface=lo
-   [BRIDGE] pose mesuree depart : {15: 0.0, 16: 0.0, 17: 0.0, 18: 0.0, 19: 0.0, 20: 0.0, 21: 0.0, 22: 0.08, 23: -0.56, 24: 0.0, 25: -0.95, 26: 0.0, 27: 1.2, 28: 0.0, 31: 0.0, 33: 5.2}
-   [BRIDGE] stage=Above side=right q=[-1.003, -0.759, 0.879, -0.313, 0.496, 1.614, 0.594] grip_rad=5.20
-   [BRIDGE] stage=Descend side=right q=[-0.744, -0.613, 1.01, 0.023, 0.335, 1.221, 0.445] grip_rad=5.20
-   [BRIDGE] stage=Close side=right q=[-0.744, -0.613, 1.01, 0.023, 0.335, 1.221, 0.445] grip_rad=0.95
-   [BRIDGE] stage=Lift side=right q=[-0.88, -1.025, 0.629, -0.51, 0.422, 1.388, 0.487] grip_rad=0.95
-   [BRIDGE] stage=Lower side=right q=[-0.744, -0.613, 1.01, 0.023, 0.335, 1.221, 0.445] grip_rad=0.95
-   [BRIDGE] stage=Release side=right q=[-0.744, -0.613, 1.01, 0.023, 0.335, 1.221, 0.445] grip_rad=5.20
-   [BRIDGE] stage=Retract side=right q=[-1.003, -0.759, 0.879, -0.313, 0.496, 1.614, 0.594] grip_rad=5.20
-   [BRIDGE] stage=Return side=right q=[0.08, -0.56, 0.0, -0.95, 0.0, 1.2, 0.0] grip_rad=5.20
-   [BRIDGE] arrete ; pire ecart publication : 14.8 ms
+   test_pont_envoyer_case7_above_against_mujoco_dds (tests.test_g1d_pont_reel.TestPontAgainstMujocoLoopback) ... ok
+   test_case_gripper_never_exceeds_ouverture_max (tests.test_g1d_pont_reel.TestPontReelSafety) ... ok
+   test_joint_limits_clamping_and_velocity_limit (tests.test_g1d_pont_reel.TestPontReelSafety) ... ok
+   test_stale_lowstate_holds_pose (tests.test_g1d_pont_reel.TestPontReelSafety) ... [BRIDGE] rt/lowstate silent: holding pose
+   ok
+   Ran 4 tests in 6.359s
+   OK
    ```
 
-2. **Test simulation MuJoCo de la trajectoire IK + saisie case 7** :
-   Commande :
-   `env -u WAYLAND_DISPLAY .venv/bin/python mujoco/test_g1_d_live_sensors.py --demo-grasp --case 7 --no-yolo --iface lo`
-   Sortie observée (exit code `0`) :
+2. **Test dry-run `g1d_pont_reel.py --interface lo --domain 1 --case 7 --jusqua Above` (avec émetteur `rt/lowstate`)** :
+   Sortie observée (`exit code 0`) :
    ```text
-   [GRASP] case=7 side=right pre_open=81.9mm (q=0.0410, lim=case) close=15.0mm (q=0.0075)
-   GRASP_VIDEO_OK case=7 lift_delta_cm=+20.3 vision=tracking.py (GrabCut+ORB+CamShift) mirror_real=False dds_tx=334 dds_tx_cmd=0 rx_ls=0 rx_ld=0 armed=False
+   [BRIDGE] mode=DRY-RUN (AUCUN ENVOI) domain=1 iface=lo
+   [BRIDGE] pose mesuree depart : {15: 0.0, ..., 22: 0.08, 23: -0.56, 25: -0.95, 27: 1.2, 33: 5.2}
+   [BRIDGE] plan valide (1 etapes, side=right) :
+     - Above    q=[-0.442, -0.319, 0.084, -0.048, 1.9, 1.358, -1.5] grip_rad=4.76
+   [BRIDGE] stage=Above side=right q=[-0.442, -0.319, 0.084, -0.048, 1.9, 1.358, -1.5] grip_rad=4.76
+   [BRIDGE] arrete ; pire ecart publication : 6.6 ms
    ```
 
 ## Ce qui n'a PAS été testé
 
-- Exécution sur le robot physique unitree G1-D (`--envoyer` sur `enp2s0`, domaine `0`).
-- Exécution contre le simulateur officiel `unitree_mujoco` (les tests DDS ont été faits en loopback `rt/lowstate` sur `lo` et contre notre scène MuJoCo `unitree_G1_D_plateau.xml`).
-- Mode `--listen` déclenché dynamiquement via `rt/tars/grasp_cmd` en continu sur le robot réel.
+- Exécution sur le robot physique Unitree G1-D (`--envoyer` sur `enp2s0`, domaine `0`).
+- Mesure physique de la position exacte du plateau sanglé sur le vrai robot et mesure de la course réelle en mm de la pince Dex1 entre `0` et `5,2 rad` (à faire sur place avant le premier essai).
+- Saisie sur les cases 1 à 6 (les cases 2 et 3 sont actuellement refusées par `plan_case_trajectory` car l'IK détecte une collision/erreur > 10 mm ; le premier essai cible uniquement la case 7).

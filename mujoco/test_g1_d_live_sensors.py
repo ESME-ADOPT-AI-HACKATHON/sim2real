@@ -38,7 +38,7 @@ class LiveSensorConfig:
     vision_repo: Optional[str] = None
     enable_yolo: Optional[bool] = None
     dds_enabled: bool = True
-    dds_domain: int = 0
+    dds_domain: int = 1
     dds_iface: str = "lo"
     mirror_real: bool = False
     arm_on_start: bool = False
@@ -455,7 +455,7 @@ class G1DLiveSensors:
         site_id: int = self._site_ids[side]
         left_hover, right_hover, _ = ARM_PRESETS[1]
         q_posture: np.ndarray = np.array(right_hover if side == "right" else left_hover, dtype=float)
-        return solve_anti_twist_ik(
+        q_sol, _, _, _ = solve_anti_twist_ik(
             model=self._model,
             base_data=self._data,
             site_id=site_id,
@@ -471,6 +471,7 @@ class G1DLiveSensors:
             angle_mors_deg=angle_mors_deg,
             single_seed=single_seed,
         )
+        return q_sol
 
     def start_grasp_demo(self, ctrl_state: LiveControlState, case_id: int = 7) -> None:
         spec_map: Dict[int, TrayCaseSpec] = {s.case_id: s for s in self._tray_cases}
@@ -1830,7 +1831,7 @@ def main() -> int:
     case_id: int = int(_parse_arg("--case", "7"))
     vision_repo: Optional[str] = _parse_arg("--vision-repo", "") or None
     dds_iface: str = _parse_arg("--iface", "lo")
-    dds_domain: int = int(_parse_arg("--domain", "0"))
+    dds_domain: int = int(_parse_arg("--domain", "1"))
     mirror_real: bool = "--mirror-real" in sys.argv
     arm_now: bool = ("--arm-now" in sys.argv) and mirror_real
     real_cam_source: str = _parse_arg("--real-cam", "")

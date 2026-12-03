@@ -141,18 +141,15 @@ def build_tray_body(offset: Tuple[float, float, float], specs: List[InstrumentSp
             )
         ):
             plateau.append(
-                ET.Element(
-                    "geom",
-                    {
-                        "name": f"cell_{spec.case_id}_mark_{edge_idx}",
-                        "type": "box",
-                        "pos": f"{ex:.5f} {ey:.5f} 0.0005",
-                        "size": f"{ehx:.5f} {ehy:.5f} 0.0005",
-                        "rgba": "0.52 0.56 0.62 1",
-                        "contype": "0",
-                        "conaffinity": "0",
-                        "density": "0",
-                    },
+                _wall_box(
+                    f"cell_{spec.case_id}_wall_{edge_idx}",
+                    (ex, ey),
+                    ehx,
+                    ehy,
+                    wall_h,
+                    wall_h,
+                    "0.52 0.56 0.62 1",
+                    mass=0.005,
                 )
             )
     return plateau
